@@ -43,10 +43,10 @@ func testSingleRunnerRaceCondition(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	port := fmt.Sprintf(":%d", networking.GetRandomPort(t))
+	addr := fmt.Sprintf("127.0.0.1:%d", networking.GetRandomPort(t))
 
 	callback := func() (*Config, error) {
-		return NewConfig(port, Routes{*route})
+		return NewConfig(addr, Routes{*route})
 	}
 
 	runner, err := NewRunner(WithConfigCallback(callback))
@@ -63,7 +63,7 @@ func testSingleRunnerRaceCondition(t *testing.T) {
 		return runner.IsReady()
 	}, 5*time.Second, 10*time.Millisecond, "Server should report as running")
 
-	conn, err := net.DialTimeout("tcp", port, 100*time.Millisecond)
+	conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
 	require.NoError(t, err, "TCP connection should succeed when IsReady() returns true")
 
 	if conn != nil {
@@ -71,7 +71,7 @@ func testSingleRunnerRaceCondition(t *testing.T) {
 	}
 
 	client := &http.Client{Timeout: 1 * time.Second}
-	resp, err := client.Get("http://" + port + "/health")
+	resp, err := client.Get("http://" + addr + "/health")
 	require.NoError(t, err, "HTTP request should succeed when IsReady()=true")
 
 	if resp != nil {
@@ -108,10 +108,10 @@ func TestIntegration_FullLifecycle(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	port := fmt.Sprintf(":%d", networking.GetRandomPort(t))
+	addr := fmt.Sprintf("127.0.0.1:%d", networking.GetRandomPort(t))
 
 	callback := func() (*Config, error) {
-		return NewConfig(port, Routes{*route})
+		return NewConfig(addr, Routes{*route})
 	}
 
 	runner, err := NewRunner(WithConfigCallback(callback))
@@ -135,11 +135,11 @@ func TestIntegration_FullLifecycle(t *testing.T) {
 		return runner.IsReady() && runner.GetState() == "Running"
 	}, 5*time.Second, 50*time.Millisecond, "Should transition to Running")
 
-	conn, err := net.DialTimeout("tcp", port, 100*time.Millisecond)
+	conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
 	require.NoError(t, err, "TCP should be available when Running")
 	require.NoError(t, conn.Close())
 	client := &http.Client{Timeout: 1 * time.Second}
-	resp, err := client.Get("http://" + port + "/status")
+	resp, err := client.Get("http://" + addr + "/status")
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	require.NoError(t, resp.Body.Close())
