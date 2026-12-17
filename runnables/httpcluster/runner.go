@@ -63,8 +63,10 @@ type Runner struct {
 	// Configuration siphon channel
 	configSiphon chan map[string]*httpserver.Config
 
-	// Current entries state
+	// Both fields are guarded by mu. If shutdown interrupts an update, the
+	// shutdown phase joins any stops already launched by that update.
 	currentEntries entriesManager
+	pendingStops   []<-chan struct{}
 
 	// Options
 	logger              *slog.Logger
@@ -183,6 +185,8 @@ func (r *Runner) waitForReady(
 		select {
 		case <-ctx.Done():
 			return false
+		case <-r.lc.StopCh():
+			return false
 		case <-timer.C:
 			if server.IsReady() {
 				return true
@@ -233,15 +237,14 @@ func (r *Runner) Run(ctx context.Context) error {
 	// Main event loop. Runs until any shutdown trigger fires; Run then
 	// drives the bounded shutdown phase.
 	r.eventLoop(runCtx)
+	runCancel() // Interrupt child work and crash backoff before joining servers.
 	return r.shutdownPhase(ctx)
 }
 
 // eventLoop is the runner's config-update select loop. It returns as soon
 // as any shutdown trigger fires — runCtx cancellation, Stop() (via
 // r.lc.StopCh), or the configSiphon being closed — so Run can drive the
-// shutdown phase from a single site. runCtx is left alive on return; Run's
-// own defer runCancel() at the top of Run handles its cleanup, and the
-// shutdown phase uses its own bounded context regardless.
+// shutdown phase from a single site. Shutdown uses its own bounded context.
 func (r *Runner) eventLoop(runCtx context.Context) {
 	logger := r.logger.WithGroup("eventLoop")
 	for {
@@ -260,6 +263,9 @@ func (r *Runner) eventLoop(runCtx context.Context) {
 				return
 			}
 
+			if r.stopping(runCtx) {
+				return
+			}
 			logger.Debug("Received configuration update", "serverCount", len(newConfigs))
 			if err := r.processConfigUpdate(runCtx, newConfigs); err != nil {
 				logger.Error("Failed to process config update", "error", err)
@@ -367,31 +373,22 @@ func (r *Runner) Stop() {
 func (r *Runner) shutdown(ctx context.Context) error {
 	logger := r.logger.WithGroup("shutdown")
 	logger.Debug("Shutting down...")
-	// Write lock: shutdown reassigns r.currentEntries (the commit below), so
-	// it must exclude the RLock readers GetServerCount()/String(). Holding
-	// only RLock here was a data race. The call chain (executeActions →
-	// stopServers/startServers) never re-acquires r.mu, so this can't
-	// self-deadlock; a concurrent removeEntryIfMatches (Lock) simply waits.
+	// Detach the current snapshot before waiting. Readers stay responsive
+	// and a delayed crash supervisor cannot resurrect a removed runner.
 	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
 	if err := r.fsm.Transition(finitestate.StatusStopping); err != nil {
 		logger.Error("Failed to transition to stopping state", "error", err)
-		// continue anyway
 	}
+	current, pending := r.currentEntries, r.pendingStops
+	r.currentEntries, r.pendingStops = newEntries(nil), nil
+	r.mu.Unlock()
 
-	// Create new entries marking all servers for stop
-	stopConfigs := make(map[string]*httpserver.Config)
-	// Empty map means all servers should be removed
-	desiredEntries := newEntries(stopConfigs)
-	pendingEntries := r.currentEntries.buildPendingEntries(desiredEntries)
-	// Shutdown ignores the start-failure flag: nothing to start during shutdown,
-	// and the cluster is already moving to Stopped.
-	updatedEntries, _ := r.executeActions(ctx, pendingEntries)
-	r.currentEntries = updatedEntries.commit()
+	_, toStop := current.buildPendingEntries(newEntries(nil)).getPendingActions()
+	pending = append(pending, r.stopServers(current, toStop)...)
+	if !waitForStops(ctx, nil, pending) {
+		r.setStateError()
+		return fmt.Errorf("waiting for HTTP cluster servers to stop: %w", ctx.Err())
+	}
 
 	if err := r.fsm.Transition(finitestate.StatusStopped); err != nil {
 		logger.Error("Failed to transition to stopped state", "error", err)
@@ -491,7 +488,12 @@ func (r *Runner) executeActions(ctx context.Context, pending entriesManager) (en
 
 	// Phase 1: Stop servers that need to be stopped
 	if len(toStop) > 0 {
-		current = r.stopServers(ctx, current, toStop)
+		// Always stop the old instances. A pending restart holds the new config.
+		stops := r.stopServers(r.currentEntries, toStop)
+		if !waitForStops(ctx, r.lc.StopCh(), stops) {
+			r.pendingStops = append(r.pendingStops, stops...)
+			return current, false
+		}
 
 		// Delay after stopping servers to allow OS to release sockets
 		// before binding to the same ports again
@@ -500,6 +502,8 @@ func (r *Runner) executeActions(ctx context.Context, pending entriesManager) (en
 			select {
 			case <-ctx.Done():
 				logger.Debug("Context cancelled during port release wait")
+				return current, false
+			case <-r.lc.StopCh():
 				return current, false
 			case <-time.After(r.restartDelay):
 				// Continue after delay
@@ -516,50 +520,53 @@ func (r *Runner) executeActions(ctx context.Context, pending entriesManager) (en
 	return current, startFailed
 }
 
-// stopServers handles stopping servers and clearing their runtime state.
-func (r *Runner) stopServers(
-	_ context.Context,
-	current entriesManager,
-	toStop []string,
-) entriesManager {
-	logger := r.logger.WithGroup("stopServers")
-	logger.Debug("Processing server stops", "count", len(toStop))
-
-	var wg sync.WaitGroup
-
-	// Stop all servers in parallel
-	for _, id := range toStop {
+// stopServers cancels all affected children and calls Stop concurrently.
+// Closing each channel never blocks, even if the shutdown deadline expires.
+func (r *Runner) stopServers(current entriesManager, ids []string) []<-chan struct{} {
+	stops := make([]<-chan struct{}, 0, len(ids))
+	for _, id := range ids {
 		entry := current.get(id)
-		logger := logger.With("id", id)
 		if entry == nil || entry.runner == nil {
-			logger.Debug("Skipping stop for entry - does not exist or not running")
 			continue
 		}
-
-		logger.Debug("Stopping server", "addr", entry.config.ListenAddr)
-		wg.Add(1)
-		go func(id string, entry *serverEntry) {
-			defer wg.Done()
-			entry.runner.Stop()
-			if entry.cancel != nil {
-				entry.cancel()
-			}
-			logger.Debug("Server stopped", "addr", entry.config.ListenAddr)
-		}(id, entry)
-	}
-	wg.Wait()
-
-	// Clear runtime for stopped servers
-	for _, id := range toStop {
-		logger := logger.With("id", id)
-		logger.Debug("Clearing runtime for stopped server")
-		if updated := current.clearRuntime(id); updated != nil {
-			current = updated
+		if entry.cancel != nil {
+			entry.cancel()
 		}
-		logger.Debug("Runtime cleared for stopped server")
+		r.logger.Debug("Stopping server", "id", id)
+		done := make(chan struct{})
+		stops = append(stops, done)
+		go func() {
+			defer close(done)
+			entry.runner.Stop()
+		}()
 	}
+	return stops
+}
 
-	return current
+// An interrupted update leaves its in-flight stops for shutdown to join.
+// During shutdown stopCh is nil and only the shutdown deadline applies.
+func waitForStops(ctx context.Context, stopCh <-chan struct{}, stops []<-chan struct{}) bool {
+	for _, done := range stops {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return false
+		case <-stopCh:
+			return false
+		}
+	}
+	return true
+}
+
+func (r *Runner) stopping(ctx context.Context) bool {
+	select {
+	case <-ctx.Done():
+		return true
+	case <-r.lc.StopCh():
+		return true
+	default:
+		return false
+	}
 }
 
 // startServers handles starting new servers and waiting for them to be ready.
@@ -575,6 +582,9 @@ func (r *Runner) startServers(
 
 	var hadFailure bool
 	for _, id := range toStart {
+		if r.stopping(ctx) {
+			break
+		}
 		entry := current.get(id)
 		logger := logger.With("id", id)
 		if entry == nil {
@@ -606,22 +616,21 @@ func (r *Runner) startServers(
 			// to stop — not a server failure) from a real readiness failure
 			// (timeout elapsed or server reached Error/Stopped). Only the
 			// latter should trip the cluster into StatusError.
-			if ctx.Err() != nil {
-				logger.Debug("Server start aborted by context cancellation")
-				serverCancel()
-				runner.Stop()
-				current = current.removeEntry(id)
-				continue
+			if r.stopping(ctx) {
+				// Keep the instance in the snapshot so shutdown can bound Stop.
+				logger.Debug("Server start interrupted by shutdown")
+				break
 			}
 			logger.Error("Server failed to become ready",
 				"timeout", r.deadlineServerStart,
 				"state", runner.GetState())
-			// Cancel the server context to clean up
-			serverCancel()
-			runner.Stop()
-			hadFailure = true
-			// Remove entry since server failed to start
+			stops := r.stopServers(current, []string{id})
 			current = current.removeEntry(id)
+			if !waitForStops(ctx, r.lc.StopCh(), stops) {
+				r.pendingStops = append(r.pendingStops, stops...)
+				break
+			}
+			hadFailure = true
 			continue
 		}
 

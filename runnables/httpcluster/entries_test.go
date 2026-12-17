@@ -242,15 +242,16 @@ func TestNewEntries_ServerConfigChange(t *testing.T) {
 		desiredEntries := newEntries(configs)
 		entries := previous.buildPendingEntries(desiredEntries).(*entries)
 
-		assert.Equal(t, 2, entries.count(), "Config change should create stop and start entries")
+		assert.Equal(t, 1, entries.count(), "A restart should use one entry")
 		toStart, toStop := entries.getPendingActions()
 		assert.Len(t, toStart, 1)
 		assert.Len(t, toStop, 1)
 
-		assert.Contains(t, toStop, "server1:stop")
-		stopEntry := entries.get("server1:stop")
+		assert.Contains(t, toStop, "server1")
+		stopEntry := previous.get("server1")
 		require.NotNil(t, stopEntry)
-		assert.Equal(t, actionStop, stopEntry.action)
+		assert.Equal(t, actionNone, stopEntry.action)
+		assert.NotNil(t, stopEntry.runner)
 		assert.Equal(
 			t,
 			":8001",
@@ -261,7 +262,8 @@ func TestNewEntries_ServerConfigChange(t *testing.T) {
 		assert.Contains(t, toStart, "server1")
 		startEntry := entries.get("server1")
 		require.NotNil(t, startEntry)
-		assert.Equal(t, actionStart, startEntry.action)
+		assert.Equal(t, actionRestart, startEntry.action)
+		assert.Nil(t, startEntry.runner)
 		assert.Equal(t, ":8002", startEntry.config.ListenAddr, "Start entry should have new config")
 		assert.Equal(t, "server1", startEntry.id, "Start entry should preserve original ID")
 	})
@@ -522,7 +524,9 @@ func TestEntriesImmutability(t *testing.T) {
 		assert.Equal(t, ":8001", originalEntry.config.ListenAddr)
 
 		// New entries should have changes
-		assert.Equal(t, 2, newEntries.count()) // stop + start
+		assert.Equal(t, 1, newEntries.count())
+		assert.Equal(t, actionRestart, newEntries.get("server1").action)
+		assert.Equal(t, actionStart, desiredEntries.get("server1").action)
 	})
 
 	t.Run("setRuntime doesn't modify original", func(t *testing.T) {
@@ -583,9 +587,9 @@ func TestComplexScenarios(t *testing.T) {
 
 		assert.Equal(
 			t,
-			5,
+			4,
 			entries.count(),
-			"Should have entries for keep, remove(stop), change(stop), change(start), add(start)",
+			"Should have entries for keep, remove, change, add",
 		)
 
 		toStart, toStop := entries.getPendingActions()
@@ -593,8 +597,9 @@ func TestComplexScenarios(t *testing.T) {
 		assert.Len(t, toStop, 2, "Should stop removed server and old changed server")
 		assert.Equal(t, actionNone, entries.get("keep").action)
 		assert.Equal(t, actionStop, entries.get("remove").action)
-		assert.Equal(t, actionStop, entries.get("change:stop").action)
-		assert.Equal(t, actionStart, entries.get("change").action)
+		assert.ElementsMatch(t, []string{"remove", "change"}, toStop)
+		assert.ElementsMatch(t, []string{"change", "add"}, toStart)
+		assert.Equal(t, actionRestart, entries.get("change").action)
 		assert.Equal(t, actionStart, entries.get("add").action)
 
 		committed := entries.commit()
@@ -603,241 +608,19 @@ func TestComplexScenarios(t *testing.T) {
 		assert.NotNil(t, committed.get("change"), "Changed server should remain")
 		assert.NotNil(t, committed.get("add"), "Added server should remain")
 		assert.Nil(t, committed.get("remove"), "Removed server should be gone")
-		assert.Nil(t, committed.get("change:stop"), "Stop entry should be removed")
+		assert.Equal(t, actionNone, committed.get("change").action)
 	})
 }
 
-// collectEntries collects all entries from the iterator into maps for testing
-func collectEntries(
-	t *testing.T,
-	iterator func(yield func(string, *serverEntry) bool),
-) (map[string]*serverEntry, []string) {
-	t.Helper()
-	entries := make(map[string]*serverEntry)
-	var keys []string
-
-	for key, entry := range iterator {
-		entries[key] = entry
-		keys = append(keys, key)
-	}
-
-	return entries, keys
-}
-
-func TestProcessExistingServer_ServerRemoval(t *testing.T) {
-	t.Parallel()
-	t.Run("remove all servers with nil desired config", func(t *testing.T) {
-		oldEntry := createTestServerEntry(t, "server1", createTestHTTPConfig(t, ":8001"), true)
-
-		entries, keys := collectEntries(
-			t, processExistingServer("server1", oldEntry, nil),
-		)
-
-		assert.Len(t, entries, 1)
-		assert.Contains(t, keys, "server1")
-
-		entry := entries["server1"]
-		require.NotNil(t, entry)
-		assert.Equal(t, actionStop, entry.action)
-		assert.NotNil(t, entry.runner, "Runtime state should be preserved for stopping")
-	})
-
-	t.Run("remove non-running server", func(t *testing.T) {
-		oldEntry := createTestServerEntry(t, "server1", createTestHTTPConfig(t, ":8001"), false)
-
-		entries, keys := collectEntries(
-			t, processExistingServer("server1", oldEntry, nil),
-		)
-
-		assert.Empty(t, entries)
-		assert.Empty(t, keys, "Nothing should be yielded for non-running servers")
-	})
-
-	t.Run("nil old entry", func(t *testing.T) {
-		entries, keys := collectEntries(
-			t, processExistingServer("server1", nil, nil),
-		)
-
-		assert.Empty(t, entries)
-		assert.Empty(t, keys, "Nothing should be yielded for nil entries")
-	})
-}
-
-func TestProcessExistingServer_ConfigUnchanged(t *testing.T) {
-	t.Parallel()
-	t.Run("running server unchanged", func(t *testing.T) {
-		config := createTestHTTPConfig(t, ":8001")
-		oldEntry := createTestServerEntry(t, "server1", config, true)
-
-		entries, keys := collectEntries(
-			t, processExistingServer("server1", oldEntry, config),
-		)
-
-		assert.Len(t, entries, 1)
-		assert.Contains(t, keys, "server1")
-
-		entry := entries["server1"]
-		require.NotNil(t, entry)
-		assert.Equal(t, actionNone, entry.action)
-		assert.Equal(t, config, entry.config)
-		assert.NotNil(t, entry.runner, "Runtime state should be preserved")
-	})
-
-	t.Run("non-running server unchanged", func(t *testing.T) {
-		config := createTestHTTPConfig(t, ":8001")
-		oldEntry := createTestServerEntry(t, "server1", config, false)
-
-		entries, keys := collectEntries(
-			t, processExistingServer("server1", oldEntry, config),
-		)
-
-		assert.Len(t, entries, 1)
-		assert.Contains(t, keys, "server1")
-
-		entry := entries["server1"]
-		require.NotNil(t, entry)
-		assert.Equal(t, actionNone, entry.action)
-		assert.Equal(t, config, entry.config)
-		assert.Nil(t, entry.runner, "Non-running server should have no runtime state")
-	})
-}
-
-func TestProcessExistingServer_ConfigChanged(t *testing.T) {
-	t.Parallel()
-	t.Run("running server config changed", func(t *testing.T) {
-		oldConfig := createTestHTTPConfig(t, ":8001")
-		newConfig := createTestHTTPConfig(t, ":8002")
-		oldEntry := createTestServerEntry(t, "server1", oldConfig, true)
-
-		entries, keys := collectEntries(
-			t, processExistingServer("server1", oldEntry, newConfig),
-		)
-
-		assert.Len(t, entries, 2)
-		assert.Contains(t, keys, "server1:stop")
-		assert.Contains(t, keys, "server1")
-
-		stopEntry := entries["server1:stop"]
-		require.NotNil(t, stopEntry, "Stop entry should exist")
-		assert.Equal(t, actionStop, stopEntry.action, "Stop entry should have stop action")
-		assert.Equal(t, oldConfig, stopEntry.config, "Stop entry should preserve old config")
-		assert.NotNil(t, stopEntry.runner, "Stop entry should have runtime state")
-
-		startEntry := entries["server1"]
-		require.NotNil(t, startEntry, "Start entry should exist")
-		assert.Equal(t, actionStart, startEntry.action, "Start entry should have start action")
-		assert.Equal(t, newConfig, startEntry.config, "Start entry should have new config")
-		assert.Equal(t, "server1", startEntry.id, "Start entry should preserve server ID")
-		assert.Nil(t, startEntry.runner, "Start entry should not have runtime state yet")
-	})
-
-	t.Run("non-running server config changed", func(t *testing.T) {
-		oldConfig := createTestHTTPConfig(t, ":8001")
-		newConfig := createTestHTTPConfig(t, ":8002")
-		oldEntry := createTestServerEntry(t, "server1", oldConfig, false)
-
-		entries, keys := collectEntries(
-			t, processExistingServer("server1", oldEntry, newConfig),
-		)
-
-		assert.Len(t, entries, 1)
-		assert.Contains(t, keys, "server1")
-
-		entry := entries["server1"]
-		require.NotNil(t, entry)
-		assert.Equal(t, actionStart, entry.action)
-		assert.Equal(t, newConfig, entry.config)
-		assert.Equal(t, "server1", entry.id)
-		assert.Nil(t, entry.runner)
-	})
-}
-
-func TestProcessExistingServer_IteratorBehavior(t *testing.T) {
-	t.Parallel()
-	t.Run("early termination on first yield", func(t *testing.T) {
-		oldConfig := createTestHTTPConfig(t, ":8001")
-		newConfig := createTestHTTPConfig(t, ":8002")
-		oldEntry := createTestServerEntry(t, "server1", oldConfig, true)
-
-		iterator := processExistingServer("server1", oldEntry, newConfig)
-
-		var yielded []string
-		iterator(func(key string, entry *serverEntry) bool {
-			yielded = append(yielded, key)
-			return false
-		})
-
-		assert.Len(t, yielded, 1)
-		assert.Equal(t, "server1:stop", yielded[0])
-	})
-
-	t.Run("collect all entries manually", func(t *testing.T) {
-		oldConfig := createTestHTTPConfig(t, ":8001")
-		newConfig := createTestHTTPConfig(t, ":8002")
-		oldEntry := createTestServerEntry(t, "server1", oldConfig, true)
-
-		iterator := processExistingServer("server1", oldEntry, newConfig)
-
-		entries := make(map[string]*serverEntry)
-		for key, entry := range iterator {
-			entries[key] = entry
-		}
-
-		assert.Len(t, entries, 2)
-		assert.Contains(t, entries, "server1:stop")
-		assert.Contains(t, entries, "server1")
-	})
-
-	t.Run("range over iterator directly", func(t *testing.T) {
-		config := createTestHTTPConfig(t, ":8001")
-		oldEntry := createTestServerEntry(t, "server1", config, true)
-
-		iterator := processExistingServer("server1", oldEntry, config)
-
-		var count int
-		for key, entry := range iterator {
-			count++
-			assert.Equal(t, "server1", key)
-			assert.Equal(t, actionNone, entry.action)
-		}
-
-		assert.Equal(t, 1, count)
-	})
-}
-
-func TestProcessExistingServer_EdgeCases(t *testing.T) {
-	t.Parallel()
-	t.Run("nil desired config vs empty config", func(t *testing.T) {
-		oldEntry := createTestServerEntry(t, "server1", createTestHTTPConfig(t, ":8001"), true)
-
-		entries1, _ := collectEntries(
-			t, processExistingServer("server1", oldEntry, nil),
-		)
-		assert.Len(t, entries1, 1)
-		assert.Equal(t, actionStop, entries1["server1"].action)
-	})
-
-	t.Run("same config object reference", func(t *testing.T) {
-		config := createTestHTTPConfig(t, ":8001")
-		oldEntry := createTestServerEntry(t, "server1", config, true)
-
-		entries, _ := collectEntries(
-			t, processExistingServer("server1", oldEntry, config),
-		)
-		assert.Len(t, entries, 1)
-		assert.Equal(t, actionNone, entries["server1"].action)
-	})
-
-	t.Run("config with different content but same address", func(t *testing.T) {
-		config1 := createTestHTTPConfig(t, ":8001")
-		config2 := createTestHTTPConfig(t, ":8002")
-		oldEntry := createTestServerEntry(t, "server1", config1, true)
-
-		entries, keys := collectEntries(
-			t, processExistingServer("server1", oldEntry, config2),
-		)
-		assert.Len(t, entries, 2)
-		assert.Contains(t, keys, "server1:stop")
-		assert.Contains(t, keys, "server1")
-	})
+func TestPendingEntries_UnchangedWithoutRuntime(t *testing.T) {
+	config := createTestHTTPConfig(t, ":8001")
+	previous := &entries{servers: map[string]*serverEntry{
+		"server1": createTestServerEntry(t, "server1", config, false),
+		"nil":     nil,
+	}}
+	desired := newEntries(map[string]*httpserver.Config{"server1": config})
+	pending := previous.buildPendingEntries(desired)
+	require.Equal(t, 1, pending.count())
+	require.Equal(t, actionNone, pending.get("server1").action)
+	require.Nil(t, pending.get("server1").runner)
 }

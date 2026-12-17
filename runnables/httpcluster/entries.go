@@ -2,7 +2,6 @@ package httpcluster
 
 import (
 	"context"
-	"iter"
 	"maps"
 
 	"github.com/robbyt/go-supervisor/runnables/httpserver"
@@ -12,9 +11,10 @@ import (
 type action string
 
 const (
-	actionNone  action = "none"  // No change needed
-	actionStart action = "start" // Server needs to be started
-	actionStop  action = "stop"  // Server needs to be stopped
+	actionNone    action = "none"    // No change needed
+	actionStart   action = "start"   // Server needs to be started
+	actionStop    action = "stop"    // Server needs to be stopped
+	actionRestart action = "restart" // Stop the current runner and start its replacement
 )
 
 // serverEntry represents a server entry with configuration, runtime state, and pending action.
@@ -90,6 +90,9 @@ func (e *entries) getPendingActions() (toStart, toStop []string) {
 			toStart = append(toStart, id)
 		case actionStop:
 			toStop = append(toStop, id)
+		case actionRestart:
+			toStop = append(toStop, id)
+			toStart = append(toStart, id)
 		}
 	}
 	return toStart, toStop
@@ -203,99 +206,36 @@ func (e *entries) clearRuntime(id string) entriesManager {
 	return &entries{servers: newServers}
 }
 
-// processExistingServer handles the logic for processing a server from the previous state.
-// Returns an iterator that yields (key, *serverEntry) pairs to add to the servers map.
-func processExistingServer(
-	id string,
-	oldEntry *serverEntry,
-	desiredConfig *httpserver.Config,
-) iter.Seq2[string, *serverEntry] {
-	return func(yield func(string, *serverEntry) bool) {
-		if oldEntry == nil {
-			return
-		}
-
-		// Case 1: Server is removed
-		if desiredConfig == nil {
-			if oldEntry.runner != nil {
-				newEntry := *oldEntry
-				newEntry.action = actionStop
-				yield(id, &newEntry)
-			}
-			// If runner is nil, server was never started, so skip it
-			return
-		}
-
-		// Case 2: Config unchanged
-		if oldEntry.config.Equal(desiredConfig) {
-			newEntry := *oldEntry
-			newEntry.action = actionNone
-			yield(id, &newEntry)
-			return
-		}
-
-		// Case 3: Config changed - need to restart
-		if oldEntry.runner != nil {
-			// Running server marked for restart (stop then start)
-			stopEntry := *oldEntry
-			stopEntry.action = actionStop
-
-			if !yield(id+":stop", &stopEntry) {
-				return
-			}
-
-			startEntry := &serverEntry{
-				id:     id,
-				config: desiredConfig,
-				action: actionStart,
-			}
-
-			yield(id, startEntry)
-			return
-		}
-
-		// Not running, just start with new config
-		yield(id, &serverEntry{
-			id:     id,
-			config: desiredConfig,
-			action: actionStart,
-		})
-	}
-}
-
-// buildPendingEntries creates a new entries collection based on the desired state.
-// It uses the current entries as the previous state and applies the same logic as newEntries.
+// buildPendingEntries plans one action per caller-supplied ID. A restart
+// stops the runner in the current snapshot and starts the desired entry.
+// Stop actions never need to invent an ID that might name another server.
 func (e *entries) buildPendingEntries(desired entriesManager) entriesManager {
-	// Extract configs from the desired entries
 	desiredEntries, ok := desired.(*entries)
 	if !ok {
 		return e
 	}
 
-	desiredConfigs := make(map[string]*httpserver.Config)
-	for id, entry := range desiredEntries.servers {
-		desiredConfigs[id] = entry.config
-	}
-
-	servers := make(map[string]*serverEntry)
-
-	// Process existing servers (mark for stop, or update)
-	for id, oldEntry := range e.servers {
-		maps.Insert(servers, processExistingServer(id, oldEntry, desiredConfigs[id]))
-	}
-
-	// Process new servers
-	for id, config := range desiredConfigs {
-		if config == nil {
+	servers := maps.Clone(desiredEntries.servers)
+	for id, old := range e.servers {
+		if old == nil {
 			continue
 		}
-		if e.servers[id] == nil {
-			// New server
-			servers[id] = &serverEntry{
-				id:     id,
-				config: config,
-				action: actionStart,
+		next := servers[id]
+		switch {
+		case next == nil:
+			if old.runner != nil {
+				stop := *old
+				stop.action = actionStop
+				servers[id] = &stop
 			}
+		case old.config.Equal(next.config):
+			keep := *old
+			keep.action = actionNone
+			servers[id] = &keep
+		case old.runner != nil:
+			restart := *next
+			restart.action = actionRestart
+			servers[id] = &restart
 		}
 	}
 

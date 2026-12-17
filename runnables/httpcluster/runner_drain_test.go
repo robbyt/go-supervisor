@@ -17,6 +17,82 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestShutdownWaitsForChildStops(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		timeout    time.Duration
+		restarting bool
+		wantErr    bool
+	}{
+		{name: "normal", timeout: time.Second},
+		{name: "zero waits indefinitely"},
+		{name: "deadline", timeout: 10 * time.Millisecond, wantErr: true},
+		{name: "deadline during restart", timeout: 10 * time.Millisecond, restarting: true, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				release := make(chan struct{})
+				started := make(chan struct{})
+				childExited := make(chan struct{})
+				child := mocks.NewMockRunnableWithStateable()
+				child.On("Run", mock.Anything).Run(func(args mock.Arguments) {
+					<-args.Get(0).(context.Context).Done()
+					close(childExited)
+				}).Return(nil).Once()
+				child.On("IsReady").Return(true)
+				child.On("Stop").Run(func(mock.Arguments) {
+					close(started)
+					<-release
+				}).Return().Once()
+				factory := func(context.Context, string, *httpserver.Config, slog.Handler) (httpServerRunner, error) {
+					return child, nil
+				}
+				r, err := NewRunner(WithRunnerFactory(factory), WithShutdownTimeout(tc.timeout))
+				require.NoError(t, err)
+				result := make(chan error, 1)
+				go func() { result <- r.Run(t.Context()) }()
+				r.GetConfigSiphon() <- map[string]*httpserver.Config{"web": createTestHTTPConfig(t, ":8001")}
+				time.Sleep(10 * time.Millisecond) // Advance past the first readiness poll.
+				require.True(t, r.IsReady())
+				require.Equal(t, 1, r.GetServerCount())
+				if tc.restarting {
+					r.GetConfigSiphon() <- map[string]*httpserver.Config{"web": createTestHTTPConfig(t, ":8002")}
+					<-started
+					// A replacement must wait for the old listener to stop.
+					time.Sleep(time.Second)
+				}
+
+				go r.Stop()
+				<-started
+				synctest.Wait()
+				require.Equal(t, finitestate.StatusStopping, r.GetState())
+				require.Zero(t, r.GetServerCount())
+				require.Contains(t, r.String(), "Stopping")
+				select {
+				case <-childExited:
+				default:
+					t.Fatal("child context should be cancelled before Stop returns")
+				}
+				if tc.wantErr {
+					time.Sleep(tc.timeout)
+					require.ErrorIs(t, <-result, context.DeadlineExceeded)
+					require.Equal(t, finitestate.StatusError, r.GetState())
+					close(release)
+				} else {
+					if tc.timeout == 0 {
+						time.Sleep(time.Hour)
+					}
+					require.Empty(t, result)
+					close(release)
+					require.NoError(t, <-result)
+					require.Equal(t, finitestate.StatusStopped, r.GetState())
+				}
+				child.AssertExpectations(t)
+			})
+		})
+	}
+}
+
 // TestShutdownDrainsConfigSiphon verifies that external goroutines parked in a
 // send on the public siphon channel are unblocked when the runner shuts down.
 // Without the drain, a parked sender would block forever because the main
