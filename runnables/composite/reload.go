@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/robbyt/go-supervisor/internal/finitestate"
 	"github.com/robbyt/go-supervisor/supervisor"
 )
 
@@ -21,112 +20,42 @@ type ReloadableWithConfig interface {
 	ReloadWithConfig(ctx context.Context, config any)
 }
 
-// Reload updates the configuration and handles runnables appropriately. If
-// membership changes (different set of runnables), all existing runnables are
-// stopped and the new set is started.
-//
-// Concurrent callers are admitted via the FSM: the atomic Running→Reloading
-// transition is the single-flight gate. A second caller arriving while a
-// reload is already in flight observes Reloading, fails the transition, and
-// returns without queueing.
-//
-// Once admitted, the work is dispatched to Run's event loop, which owns the
-// FSM transition back to Running (or to Error on failure). This keeps Run as
-// the single FSM mutator during reload, eliminating the Run-vs-Reload race
-// where Run's shutdown sequence could otherwise observe FSM=Reloading. The
-// caller's ctx is admission-only: it cancels the request before it has been
-// accepted by Run's loop. Once accepted, Reload waits for the work to finish
-// — caller's ctx is intentionally ignored at that point so the caller never
-// observes FSM=Reloading after Reload returns.
-//
-// Cleanup follows httpserver's per-branch pattern (no catch-all defer): each
-// abort path that leaves FSM=Reloading transitions it back explicitly. A
-// catch-all defer would race the next admission gate — after handleReload
-// completed Reloading→Running and a new caller won the gate, the previous
-// caller's defer could fire `TIC(Reloading→Running)` and erroneously release
-// the new caller's gate, derailing the new request's Run loop transition.
+// Reload loads the configuration and submits it to the running event loop.
+// Concurrent calls and calls outside the Running state are ignored. The
+// caller can cancel before dispatch. After dispatch Reload waits for the
+// result, even if the caller's context expires.
 func (r *Runner[T]) Reload(ctx context.Context) error {
-	logger := r.logger.WithGroup("Reload")
-
-	// Fast-path: if the caller's ctx is already cancelled, bail before
-	// touching the FSM or invoking configCallback. Without this, the select
-	// in dispatchReload can race ctx.Done() against the reloadCh send and
-	// dispatch a request the caller has already abandoned.
-	select {
-	case <-ctx.Done():
-		logger.Debug("Reload caller ctx done before dispatch", "error", ctx.Err())
-		return ctx.Err()
-	default:
+	if err := ctx.Err(); err != nil {
+		return err
 	}
+	if !r.reloadMu.TryLock() {
+		return nil
+	}
+	defer r.reloadMu.Unlock()
 
-	if err := r.fsm.TransitionIfCurrentState(
-		finitestate.StatusRunning,
-		finitestate.StatusReloading,
-	); err != nil {
-		// Either another reload is already in flight (FSM in Reloading) or the
-		// runner is in Stopping/Stopped/Booting/Error. Either way, drop this
-		// request — there is no failure of *this* reload to surface, so don't
-		// move the FSM to Error and return nil.
-		logger.Debug("Cannot reload — runner not in Running state",
-			"current", r.fsm.GetState(), "error", err)
+	if !r.IsReady() {
 		return nil
 	}
 
-	newConfig, err := r.configCallback()
-	if err != nil {
-		logger.Error("config callback failed", "error", err)
-		r.setStateError()
-		return fmt.Errorf("%w: %w", ErrConfigCallback, err)
+	// The callback may block. Keep it outside Run, leaving the current
+	// children running and the event loop free to handle shutdown.
+	cfg, err := r.loadConfig()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
 	}
-	if newConfig == nil {
-		logger.Error("config callback returned nil")
-		r.setStateError()
-		return ErrConfigCallbackNil
-	}
-
-	return r.dispatchReload(ctx, newConfig)
-}
-
-// dispatchReload sends an accepted reload to Run's event loop and waits for
-// completion. On the happy path, handleReload owns the FSM transition
-// Reloading→Running; on the shutdown path, drainReloadCh owns it. On either
-// abort path before send (caller's ctx fires, runner stops), this function
-// transitions the FSM back to Running explicitly. Mirrors httpserver's
-// per-branch cleanup so we never leave a catch-all defer racing the next
-// caller's admission gate.
-func (r *Runner[T]) dispatchReload(ctx context.Context, newConfig *Config[T]) error {
-	// Buffer 1: lets the Run/drain side send-and-go without coordinating
-	// with our receive. The req only ever has one writer (whichever side
-	// runs first) and one reader.
-	req := &reloadReq[T]{cfg: newConfig, result: make(chan error, 1)}
-	select {
-	case r.reloadCh <- req:
-		// Accepted. Wait for Run's event loop (or drainReloadCh on Run
-		// exit) to send the outcome on req.result. The send happens-before
-		// the receive, so we read whatever Run produced.
-		r.logger.Debug("Waiting for reload req result...")
-		return <-req.result
-	case <-ctx.Done():
-		r.abortDispatch("Reload caller ctx done before dispatch", "error", ctx.Err())
-		return ctx.Err()
-	case <-r.lc.DoneCh():
-		r.abortDispatch("Runner stopped before reload dispatch")
+	if !r.IsReady() {
 		return ErrReloadAbandoned
 	}
-}
-
-// abortDispatch is the per-branch cleanup for dispatchReload's abort paths.
-// Reload moved FSM Running→Reloading at admission; we must put it back to
-// Running before returning so the next admission gate sees a clean state. If
-// the transition fails (e.g., FSM was already moved by a concurrent shutdown
-// or setStateError), escalate to Error: by this point the FSM is in some
-// terminal-leaning state and a stuck Reloading is the worst outcome.
-func (r *Runner[T]) abortDispatch(reason string, attrs ...any) {
-	logger := r.logger.WithGroup("dispatchReload")
-	logger.Debug(reason, attrs...)
-	if err := r.fsm.Transition(finitestate.StatusRunning); err != nil {
-		logger.Error("Failed to transition Reloading→Running", "error", err)
-		r.setStateError()
+	req := &reloadReq[T]{cfg: cfg, err: err, result: make(chan error, 1)}
+	select {
+	case r.reloadCh <- req:
+		return <-req.result
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-r.lc.StopCh():
+		return ErrReloadAbandoned
+	case <-r.lc.DoneCh():
+		return ErrReloadAbandoned
 	}
 }
 

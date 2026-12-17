@@ -552,125 +552,45 @@ func TestCompositeRunner_Reload(t *testing.T) {
 	})
 }
 
-// TestCompositeRunner_Reload_Errors tests error paths in the Reload method
 func TestCompositeRunner_Reload_Errors(t *testing.T) {
 	t.Parallel()
+	callbackErr := errors.New("config error during reload")
+	for _, tc := range []struct {
+		name string
+		err  error
+		want error
+	}{
+		{"callback returns an error", callbackErr, ErrConfigCallback},
+		{"callback returns nil config", nil, ErrConfigCallbackNil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				calls := 0
+				runner, err := NewRunner(func() (*Config[*mocks.Runnable], error) {
+					calls++
+					if calls == 1 {
+						return NewConfig[*mocks.Runnable]("initial", nil)
+					}
+					return nil, tc.err
+				})
+				require.NoError(t, err)
+				done := make(chan error, 1)
+				go func() { done <- runner.Run(t.Context()) }()
+				synctest.Wait()
+				require.True(t, runner.IsReady())
 
-	t.Run("fsm transition to reloading fails", func(t *testing.T) {
-		// When the initial Transition(Reloading) fails (e.g. FSM is in
-		// Stopping/Stopped/Booting/Error), Reload must NOT promote that to
-		// the Error state — it's "wrong state for reload" control flow,
-		// not a runner failure.
-		mockFSM := new(MockStateMachine)
-		mockFSM.On("TransitionIfCurrentState",
-			finitestate.StatusRunning, finitestate.StatusReloading).
-			Return(errors.New("transition error")).
-			Once()
-		mockFSM.On("GetState").Return(finitestate.StatusStopped).Maybe()
-
-		mockRunnable := mocks.NewMockRunnable()
-		mockRunnable.On("String").Return("runnable1").Maybe()
-
-		entries := []RunnableEntry[*mocks.Runnable]{
-			{Runnable: mockRunnable, Config: nil},
-		}
-
-		configCallback := func() (*Config[*mocks.Runnable], error) {
-			return NewConfig("test", entries)
-		}
-
-		runner, err := NewRunner(configCallback)
-		require.NoError(t, err)
-		runner.fsm = mockFSM
-
-		require.NoError(t, runner.Reload(t.Context()))
-
-		// SetState(Error) must NOT be called — that would be wrong control flow.
-		mockFSM.AssertNotCalled(t, "SetState", finitestate.StatusError)
-		mockFSM.AssertExpectations(t)
-	})
-
-	t.Run("config callback error during reload", func(t *testing.T) {
-		// Setup mock FSM with expected transitions
-		mockFSM := new(MockStateMachine)
-		mockFSM.On("TransitionIfCurrentState",
-			finitestate.StatusRunning, finitestate.StatusReloading).
-			Return(nil).Once()
-		mockFSM.On("SetState", finitestate.StatusError).Return(nil).Once()
-		mockFSM.On("GetState").Return(finitestate.StatusError).Maybe()
-		// Must not expect Transition to Running since error path should prevent that
-
-		// Create config callback that returns an error
-		expectedErr := errors.New("config error during reload")
-		configCallback := func() (*Config[*mocks.Runnable], error) {
-			return nil, expectedErr
-		}
-
-		// Create runner
-		runner, err := NewRunner(configCallback)
-		require.NoError(t, err)
-
-		// Replace FSM with our mock
-		runner.fsm = mockFSM
-
-		// Call Reload - should handle the callback error and surface it
-		// via the new error return per the T3.1 contract.
-		reloadErr := runner.Reload(t.Context())
-		require.Error(t, reloadErr)
-		require.ErrorIs(t, reloadErr, ErrConfigCallback,
-			"the package sentinel must be reachable via errors.Is")
-		require.ErrorIs(t, reloadErr, expectedErr,
-			"the caller's underlying error must be preserved in the chain")
-
-		// Verify FSM methods were called as expected
-		mockFSM.AssertExpectations(t)
-
-		// Verify we're in error state
-		assert.Equal(t, finitestate.StatusError, mockFSM.GetState())
-	})
-
-	t.Run("config callback returns nil config", func(t *testing.T) {
-		// Setup mock FSM with expected transitions
-		mockFSM := new(MockStateMachine)
-		mockFSM.On("TransitionIfCurrentState",
-			finitestate.StatusRunning, finitestate.StatusReloading).
-			Return(nil).Once()
-		mockFSM.On("SetState", finitestate.StatusError).Return(nil).Once()
-		mockFSM.On("GetState").Return(finitestate.StatusError).Maybe()
-		// Must not expect Transition to Running since error path should prevent that
-
-		// Create config callback that returns nil config without error
-		callCount := 0
-		configCallback := func() (*Config[*mocks.Runnable], error) {
-			callCount++
-			// Return nil config but no error (which is still an error condition)
-			return nil, nil
-		}
-
-		// Create runner
-		runner, err := NewRunner(configCallback)
-		require.NoError(t, err)
-
-		// Replace FSM with our mock
-		runner.fsm = mockFSM
-
-		// Call Reload - nil config surfaces via the new error return.
-		reloadErr := runner.Reload(t.Context())
-		require.Error(t, reloadErr)
-		require.ErrorIs(t, reloadErr, ErrConfigCallbackNil,
-			"the nil-from-callback sentinel must be reachable via errors.Is")
-
-		// Verify FSM methods were called as expected
-		mockFSM.AssertExpectations(t)
-		assert.Equal(t, 1, callCount, "Config callback should be called once")
-		assert.Equal(t, finitestate.StatusError, mockFSM.GetState(), "Should be in error state")
-	})
-
-	// Panic-propagation subtests deleted: child Reload now runs in Run's
-	// goroutine (handleReload) rather than inline in Reload's caller, so a
-	// panicking child no longer propagates through Reload's stack frame.
-	// That tradeoff is the explicit point of the structural refactor — keep
-	// FSM mutation single-threaded inside Run.
+				err = runner.Reload(t.Context())
+				require.ErrorIs(t, err, tc.want)
+				if tc.err != nil {
+					require.ErrorIs(t, err, tc.err)
+				}
+				require.Equal(t, 2, calls)
+				require.Equal(t, finitestate.StatusError, runner.GetState())
+				runner.Stop()
+				require.NoError(t, <-done)
+			})
+		})
+	}
 }
 
 // TestGetConfig_NilCase tests the getConfig method's handling of nil cases
@@ -770,106 +690,33 @@ func TestSetStateError(t *testing.T) {
 	})
 }
 
-// TestAbortDispatch covers the per-branch cleanup helper used by
-// dispatchReload's ctx.Done()/lc.DoneCh() abort paths.
-func TestAbortDispatch(t *testing.T) {
+func TestCompositeRunner_ReloadCancelledDuringCallback(t *testing.T) {
 	t.Parallel()
-
-	configCallback := func() (*Config[*mocks.Runnable], error) {
-		return NewConfig("test", []RunnableEntry[*mocks.Runnable]{})
-	}
-
-	t.Run("transitions Reloading to Running", func(t *testing.T) {
-		runner, err := NewRunner(configCallback)
-		require.NoError(t, err)
-
-		require.NoError(t, runner.fsm.Transition(finitestate.StatusBooting))
-		require.NoError(t, runner.fsm.Transition(finitestate.StatusRunning))
-		require.NoError(t, runner.fsm.Transition(finitestate.StatusReloading))
-
-		runner.abortDispatch("test reason")
-
-		assert.Equal(t, finitestate.StatusRunning, runner.fsm.GetState())
-	})
-
-	t.Run("escalates to Error when transition fails", func(t *testing.T) {
-		mockFSM := new(MockStateMachine)
-		mockFSM.On("Transition", finitestate.StatusRunning).
-			Return(errors.New("transition failed")).Once()
-		mockFSM.On("SetState", finitestate.StatusError).Return(nil).Once()
-
-		runner, err := NewRunner(configCallback)
-		require.NoError(t, err)
-		runner.fsm = mockFSM
-
-		runner.abortDispatch("test reason", "key", "value")
-
-		mockFSM.AssertExpectations(t)
-	})
-}
-
-// TestDispatchReload_AbortBranches exercises the two abort cases of
-// dispatchReload's select. Both branches require reloadCh to be unable to
-// accept the send, so the test pre-fills the cap-1 buffer with a sentinel
-// request that no goroutine will consume.
-func TestDispatchReload_AbortBranches(t *testing.T) {
-	t.Parallel()
-
-	configCallback := func() (*Config[*mocks.Runnable], error) {
-		return NewConfig("test", []RunnableEntry[*mocks.Runnable]{})
-	}
-
-	bringToReloading := func(t *testing.T, r *Runner[*mocks.Runnable]) {
-		t.Helper()
-		require.NoError(t, r.fsm.Transition(finitestate.StatusBooting))
-		require.NoError(t, r.fsm.Transition(finitestate.StatusRunning))
-		require.NoError(t, r.fsm.Transition(finitestate.StatusReloading))
-	}
-
-	t.Run("ctx.Done branch", func(t *testing.T) {
-		runner, err := NewRunner(configCallback)
-		require.NoError(t, err)
-
-		// Hold lc.DoneCh open so the lc.DoneCh case is not ready and the
-		// select must pick ctx.Done deterministically. Don't call the
-		// returned `done` — it stays held for the duration of the test.
-		_ = runner.lc.Started()
-
-		bringToReloading(t, runner)
-
-		// Fill the cap-1 reloadCh buffer so the send case blocks.
-		runner.reloadCh <- &reloadReq[*mocks.Runnable]{result: make(chan error, 1)}
-
+	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
-		cancel()
-
-		newConfig, err := NewConfig("dispatched", []RunnableEntry[*mocks.Runnable]{})
+		defer cancel()
+		calls := 0
+		runner, err := NewRunner(func() (*Config[*mocks.Runnable], error) {
+			calls++
+			if calls == 2 {
+				cancel()
+				return NewConfig[*mocks.Runnable]("cancelled", nil)
+			}
+			return NewConfig[*mocks.Runnable]("initial", nil)
+		})
 		require.NoError(t, err)
+		done := make(chan error, 1)
+		go func() { done <- runner.Run(t.Context()) }()
+		synctest.Wait()
+		require.True(t, runner.IsReady())
 
-		require.ErrorIs(t, runner.dispatchReload(ctx, newConfig), context.Canceled,
-			"ctx.Done branch must return ctx.Err()")
-
-		assert.Equal(t, finitestate.StatusRunning, runner.fsm.GetState())
-	})
-
-	t.Run("lc.DoneCh branch", func(t *testing.T) {
-		runner, err := NewRunner(configCallback)
-		require.NoError(t, err)
-
-		// Don't call lc.Started() — DoneCh returns the always-closed
-		// sentinel, making the lc.DoneCh case the only ready case once
-		// the buffer is full and ctx is live.
-		bringToReloading(t, runner)
-
-		runner.reloadCh <- &reloadReq[*mocks.Runnable]{result: make(chan error, 1)}
-
-		newConfig, err := NewConfig("dispatched", []RunnableEntry[*mocks.Runnable]{})
-		require.NoError(t, err)
-
-		require.ErrorIs(t, runner.dispatchReload(t.Context(), newConfig), ErrReloadAbandoned,
-			"lc.DoneCh branch must surface ErrReloadAbandoned")
-
-		assert.Equal(t, finitestate.StatusRunning, runner.fsm.GetState())
+		require.ErrorIs(t, runner.Reload(ctx), context.Canceled)
+		require.Equal(t, "initial", runner.currentConfig.Load().Name)
+		require.True(t, runner.IsReady())
+		require.NoError(t, runner.Reload(t.Context()))
+		require.Equal(t, 3, calls)
+		runner.Stop()
+		require.NoError(t, <-done)
 	})
 }
 
@@ -893,12 +740,11 @@ func TestHandleReload_Branches(t *testing.T) {
 
 		require.NoError(t, runner.fsm.Transition(finitestate.StatusBooting))
 		require.NoError(t, runner.fsm.Transition(finitestate.StatusRunning))
-		require.NoError(t, runner.fsm.Transition(finitestate.StatusReloading))
 
 		emptyConfig, err := NewConfig("empty", []RunnableEntry[*mocks.Runnable]{})
 		require.NoError(t, err)
 
-		require.NoError(t, runner.handleReload(t.Context(), emptyConfig))
+		require.NoError(t, runner.handleReload(t.Context(), &reloadReq[*mocks.Runnable]{cfg: emptyConfig}))
 		assert.Equal(t, finitestate.StatusRunning, runner.fsm.GetState())
 	})
 
@@ -915,7 +761,6 @@ func TestHandleReload_Branches(t *testing.T) {
 
 		require.NoError(t, runner.fsm.Transition(finitestate.StatusBooting))
 		require.NoError(t, runner.fsm.Transition(finitestate.StatusRunning))
-		require.NoError(t, runner.fsm.Transition(finitestate.StatusReloading))
 
 		mockRunnable := mocks.NewMockRunnable()
 		mockRunnable.On("String").Return("forces-membership-change").Maybe()
@@ -924,7 +769,7 @@ func TestHandleReload_Branches(t *testing.T) {
 		})
 		require.NoError(t, err)
 
-		require.Error(t, runner.handleReload(t.Context(), newConfig))
+		require.Error(t, runner.handleReload(t.Context(), &reloadReq[*mocks.Runnable]{cfg: newConfig}))
 		assert.Equal(t, finitestate.StatusError, runner.fsm.GetState())
 	})
 
@@ -932,6 +777,7 @@ func TestHandleReload_Branches(t *testing.T) {
 		// Mock the FSM so the success-path Transition(Running) returns an
 		// error after reloadSkipRestart succeeds.
 		mockFSM := new(MockStateMachine)
+		mockFSM.On("Transition", finitestate.StatusReloading).Return(nil).Once()
 		mockFSM.On("Transition", finitestate.StatusRunning).
 			Return(errors.New("transition failed")).Once()
 		mockFSM.On("SetState", finitestate.StatusError).Return(nil).Once()
@@ -946,7 +792,7 @@ func TestHandleReload_Branches(t *testing.T) {
 		emptyConfig, err := NewConfig("empty", []RunnableEntry[*mocks.Runnable]{})
 		require.NoError(t, err)
 
-		require.Error(t, runner.handleReload(t.Context(), emptyConfig))
+		require.Error(t, runner.handleReload(t.Context(), &reloadReq[*mocks.Runnable]{cfg: emptyConfig}))
 		mockFSM.AssertExpectations(t)
 	})
 }
@@ -1557,7 +1403,7 @@ func TestHasMembershipChanged(t *testing.T) {
 }
 
 // TestCompositeRunner_ReloadAfterStop verifies that calling Reload after Stop
-// returns promptly instead of hanging. The FSM admission gate fails (state is
+// returns promptly instead of hanging. The admission gate fails (state is
 // Stopped, not Running), so Reload returns without dispatching.
 func TestCompositeRunner_ReloadAfterStop(t *testing.T) {
 	t.Parallel()
@@ -1617,7 +1463,7 @@ func TestCompositeRunner_ReloadAfterStop(t *testing.T) {
 	select {
 	case <-reloadDone:
 	case <-time.After(2 * time.Second):
-		t.Fatal("Reload after Stop did not return — likely hung in dispatchReload")
+		t.Fatal("Reload after Stop did not return")
 	}
 
 	cancel()
@@ -1638,7 +1484,7 @@ func TestCompositeRunner_ReloadWaitsThroughCallerCtxCancel(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		// Slow-stop child blocks Run inside reloadWithRestart, parking the
-		// Reload caller on req.done. The caller's ctx is cancelled while
+		// Reload caller on req.result. The caller's ctx is cancelled while
 		// parked — Reload MUST keep waiting until close(slowStop).
 		slowStop := make(chan struct{})
 		mockRunnable1 := mocks.NewMockRunnable()
@@ -1691,7 +1537,7 @@ func TestCompositeRunner_ReloadWaitsThroughCallerCtxCancel(t *testing.T) {
 			reloadReturned.Store(true)
 		}()
 
-		// Wait until Reload is parked on req.done (synctest quiescence proves
+		// Wait until Reload is parked on req.result (synctest quiescence proves
 		// the bubble has nothing to schedule — Reload's blocked goroutine is
 		// the only suspension).
 		synctest.Wait()
@@ -1703,7 +1549,7 @@ func TestCompositeRunner_ReloadWaitsThroughCallerCtxCancel(t *testing.T) {
 			"Reload must wait for completion even after caller ctx cancel")
 
 		// Release the slow child. Run finishes the membership-change reload,
-		// transitions FSM Reloading→Running, closes req.done. Reload returns.
+		// transitions FSM Reloading→Running, replies on req.result. Reload returns.
 		close(slowStop)
 		select {
 		case <-reloadDone:
@@ -1723,12 +1569,7 @@ func TestCompositeRunner_ReloadWaitsThroughCallerCtxCancel(t *testing.T) {
 	})
 }
 
-// TestCompositeRunner_PreCancelledReloadCtx verifies that calling Reload with
-// a pre-cancelled ctx is a clean no-op: the FSM gate succeeds (Running →
-// Reloading), dispatchReload's outer select fires ctx.Done() before sending,
-// and the deferred FSM cleanup transitions Reloading → Running. No side
-// effects (no Stop, no config swap, no boot of new entries) and the FSM is
-// NOT in Error.
+// A pre-cancelled context must have no side effects.
 func TestCompositeRunner_PreCancelledReloadCtx(t *testing.T) {
 	t.Parallel()
 
@@ -1841,10 +1682,7 @@ func TestCompositeRunner_CancelledReloadDoesNotErrorState(t *testing.T) {
 	}
 }
 
-// TestCompositeRunner_ReloadAfterStopDoesNotErrorState covers the initial
-// Transition(Reloading) failure path: after Stop, FSM is Stopped, and a
-// Reload call's first transition fails. The runner must NOT be moved to
-// Error — it's a "wrong state for reload" message, not a runner failure.
+// A late call sees Stopped and returns without entering the event loop.
 func TestCompositeRunner_ReloadAfterStopDoesNotErrorState(t *testing.T) {
 	t.Parallel()
 
@@ -1873,10 +1711,6 @@ func TestCompositeRunner_ReloadAfterStopDoesNotErrorState(t *testing.T) {
 		func() bool { return runner.GetState() == finitestate.StatusStopped },
 		2*time.Second, 10*time.Millisecond)
 
-	// Reload after Stop. Initial Transition(Reloading) will fail; the
-	// admission gate returns nil (not an error) because there's no failure
-	// of *this* reload to surface — just a stale request against a stopped
-	// runner.
 	require.NoError(t, runner.Reload(t.Context()))
 
 	require.Equal(t, finitestate.StatusStopped, runner.GetState(),
@@ -1891,116 +1725,60 @@ func TestCompositeRunner_ReloadAfterStopDoesNotErrorState(t *testing.T) {
 	}
 }
 
-// TestCompositeRunner_DrainReloadCh_OnShutdown verifies that the deferred
-// drainReloadCh in Run() clears a request that arrives DURING shutdown — the
-// window between waitForEvent exiting (and inline drain running with empty
-// buffer) and Run main returning (when defer drainReloadCh fires).
-//
-// Determinism: a slow-stop child blocks Run inside stopAllRunnables. While
-// blocked, FSM is Stopping, waitForEvent has already exited. We send the
-// stale request then — it lands in an empty buffer with no consumer. Only
-// the deferred drainReloadCh can clear it. If it gets cleared, drain ran;
-// if it survives, drain is broken.
-func TestCompositeRunner_DrainReloadCh_OnShutdown(t *testing.T) {
+// Shutdown must be able to finish while a reload callback is blocked.
+// A late callback cannot enqueue work or change the terminal state.
+func TestCompositeRunner_StopDuringReloadCallback(t *testing.T) {
 	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"valid config", nil},
+		{"callback error", errors.New("late callback error")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				entered := make(chan struct{})
+				release := make(chan struct{})
+				calls := 0
+				runner, err := NewRunner(func() (*Config[*mocks.Runnable], error) {
+					calls++
+					if calls == 2 {
+						close(entered)
+						<-release
+						if tc.err != nil {
+							return nil, tc.err
+						}
+						return NewConfig[*mocks.Runnable]("late", nil)
+					}
+					return NewConfig[*mocks.Runnable]("initial", nil)
+				})
+				require.NoError(t, err)
+				runDone := make(chan error, 1)
+				go func() { runDone <- runner.Run(t.Context()) }()
+				synctest.Wait()
+				require.True(t, runner.IsReady())
 
-	slowStop := make(chan struct{})
-	mockChild := mocks.NewMockRunnable()
-	mockChild.On("String").Return("child").Maybe()
-	mockChild.On("Run", mock.Anything).Run(func(args mock.Arguments) {
-		<-args.Get(0).(context.Context).Done()
-	}).Return(context.Canceled).Maybe()
-	mockChild.On("Stop").Run(func(_ mock.Arguments) { <-slowStop }).Return().Maybe()
+				reloadDone := make(chan error, 1)
+				go func() { reloadDone <- runner.Reload(t.Context()) }()
+				<-entered
+				require.True(t, runner.IsReady())
+				require.NoError(t, runner.Reload(t.Context()))
+				require.Equal(t, 2, calls, "second reload should be dropped")
 
-	altChild := mocks.NewMockRunnable()
-	altChild.On("String").Return("alt").Maybe()
-	altChild.On("Run", mock.Anything).Run(func(args mock.Arguments) {
-		<-args.Get(0).(context.Context).Done()
-	}).Return(context.Canceled).Maybe()
-	altChild.On("Stop").Return().Maybe()
-
-	cb := func() (*Config[*mocks.Runnable], error) {
-		return NewConfig("initial", []RunnableEntry[*mocks.Runnable]{{Runnable: mockChild}})
-	}
-
-	runner, err := NewRunner(cb)
-	require.NoError(t, err)
-
-	runCtx, runCancel := context.WithCancel(t.Context())
-	defer runCancel()
-	runErr := make(chan error, 1)
-	go func() { runErr <- runner.Run(runCtx) }()
-	require.Eventually(t, runner.IsReady, 2*time.Second, 10*time.Millisecond)
-
-	// Trigger Stop in a goroutine — it'll block in stopAllRunnables on slowStop.
-	stopReturned := make(chan struct{})
-	go func() {
-		runner.Stop()
-		close(stopReturned)
-	}()
-
-	// Wait for FSM Stopping. This proves: waitForEvent has returned,
-	// inline drainReloadCh ran (with empty buffer), TransitionIfCurrentState
-	// moved Running→Stopping, and we're now blocked in stopAllRunnables.
-	require.Eventually(t,
-		func() bool { return runner.GetState() == finitestate.StatusStopping },
-		2*time.Second, 10*time.Millisecond,
-		"runner did not reach Stopping — slow-stop wedge failed")
-
-	// Now send the stale request. waitForEvent is gone; only deferred
-	// drainReloadCh can clear this and close req.done.
-	staleCfg, err := NewConfig("stale", []RunnableEntry[*mocks.Runnable]{{Runnable: altChild}})
-	require.NoError(t, err)
-	stale := &reloadReq[*mocks.Runnable]{cfg: staleCfg, result: make(chan error, 1)}
-	runner.reloadCh <- stale
-	require.Len(t, runner.reloadCh, 1, "stale request must land in buffer")
-
-	// Release stopAllRunnables — Run completes, defers fire, drainReloadCh runs.
-	close(slowStop)
-
-	select {
-	case <-stopReturned:
-	case <-time.After(2 * time.Second):
-		t.Fatal("Stop did not return after slowStop released")
-	}
-
-	// Buffer must be empty — only the deferred drainReloadCh could have
-	// cleared the stale request we sent during Stopping.
-	require.Empty(t, runner.reloadCh,
-		"deferred drainReloadCh must have cleared the stale request")
-
-	// drainReloadCh sends the abandonment error on req.result so any
-	// caller blocked on the receive unblocks deterministically.
-	select {
-	case err := <-stale.result:
-		require.Error(t, err, "drainReloadCh must surface the abandonment error")
-	case <-time.After(2 * time.Second):
-		t.Fatal("drainReloadCh must send on req.result so callers unblock")
-	}
-
-	// Side effects from the stale request must NOT have fired — altChild
-	// was never started; drainReloadCh closes done without running apply.
-	altChild.AssertNotCalled(t, "Run")
-	altChild.AssertNotCalled(t, "Stop")
-
-	runCancel()
-	select {
-	case err := <-runErr:
-		require.NoError(t, err)
-	case <-time.After(2 * time.Second):
-		t.Fatal("Run did not return after ctx cancel")
+				runner.Stop()
+				require.NoError(t, <-runDone)
+				close(release)
+				require.ErrorIs(t, <-reloadDone, ErrReloadAbandoned)
+				require.Equal(t, finitestate.StatusStopped, runner.GetState())
+				require.Equal(t, "initial", runner.currentConfig.Load().Name)
+				require.Empty(t, runner.reloadCh)
+			})
+		})
 	}
 }
 
-// TestCompositeRunner_ConcurrentReload_DropsOnBusy verifies the FSM
-// admission gate's drop-on-busy semantics: while one Reload is in flight (the
-// FSM is in Reloading), concurrent Reload callers fail the
-// TransitionIfCurrentState gate, return immediately without queueing, and do
-// NOT trigger a second pass through the child's Reload.
-//
-// This is the contract that replaced the prior reloadMu-based queueing: a
-// reload pulls the latest config; if a reload is already in flight, the new
-// caller's request is redundant and is dropped.
+// Overlapping calls are dropped while the event loop is applying a reload.
 func TestCompositeRunner_ConcurrentReload_DropsOnBusy(t *testing.T) {
 	t.Parallel()
 
@@ -2020,7 +1798,7 @@ func TestCompositeRunner_ConcurrentReload_DropsOnBusy(t *testing.T) {
 	mockChild.On("Stop").Return().Maybe()
 	// Reload blocks on releaseReload, holding the parent FSM in Reloading.
 	// .Once() asserts that exactly one Reload reaches the child — concurrent
-	// callers must be dropped at the FSM admission gate.
+	// callers must be dropped at the admission gate.
 	mockChild.On("Reload", mock.Anything).Run(func(_ mock.Arguments) {
 		<-releaseReload
 	}).Return(nil).Once()
@@ -2052,15 +1830,13 @@ func TestCompositeRunner_ConcurrentReload_DropsOnBusy(t *testing.T) {
 		return runner.GetState() == finitestate.StatusReloading
 	}, 2*time.Second, 5*time.Millisecond, "first reload must enter Reloading")
 
-	// Spawn N concurrent reloads — each must hit the FSM gate, fail, and
+	// Spawn N concurrent reloads — each must hit the admission gate, fail, and
 	// return immediately. They MUST NOT queue and MUST NOT call child.Reload.
 	const concurrent = 10
 	var others sync.WaitGroup
 	for range concurrent {
 		others.Go(func() {
-			// These reloads are expected to bail at the FSM admission gate.
-			// Reload returns nil for that path (not an error of *this* reload).
-			require.NoError(t, runner.Reload(t.Context()))
+			assert.NoError(t, runner.Reload(t.Context()))
 		})
 	}
 	// All N must return promptly (they bail at admission). If they queue on a
@@ -2100,9 +1876,9 @@ func TestCompositeRunner_ConcurrentReload_DropsOnBusy(t *testing.T) {
 	}, 2*time.Second, 10*time.Millisecond, "runner should shut down cleanly")
 }
 
-// TestCompositeRunner_ConcurrentReload exercises the FSM admission gate
+// TestCompositeRunner_ConcurrentReload exercises the admission gate
 // under fan-in: 10 concurrent Reload callers must leave the runner in
-// Running, never Error. The FSM gate (TIC(Running, Reloading)) admits at
+// Running, never Error. The admission gate admits at
 // most one in-flight reload at a time; the rest drop.
 //
 // Run under synctest so the scheduling is deterministic and the test does
@@ -2142,18 +1918,10 @@ func TestCompositeRunner_ConcurrentReload(t *testing.T) {
 		synctest.Wait()
 		require.True(t, runner.IsReady())
 
-		// Fan out 10 concurrent Reload callers. The FSM admission gate
-		// (TIC(Running, Reloading)) admits one at a time; the rest fail the
-		// gate and drop. Each admitted call dispatches through Run's event
-		// loop, which owns the Reloading→Running transition on completion.
-		// wg.Wait is durably blocking under synctest because wg.Go was
-		// called inside the bubble.
+		// Concurrent callers either apply a reload or return immediately.
 		var wg sync.WaitGroup
 		for range 10 {
 			wg.Go(func() {
-				// Each Reload either dispatches successfully or bails at
-				// the FSM admission gate (which returns nil — not a
-				// failure of *this* reload).
 				assert.NoError(t, runner.Reload(t.Context()))
 			})
 		}
@@ -2241,12 +2009,11 @@ func TestComposite_Reload_CtxCancelDoesNotForceError(t *testing.T) {
 	// Production callers reach this state via boot(); the test skips
 	// boot to exercise handleReload in isolation.
 	runner.setConfig(cfg)
-	// Force FSM into Reloading directly so handleReload can run without
+	// Force FSM into Running directly so handleReload can run without
 	// going through dispatch.
 	require.NoError(t, runner.fsm.SetState(finitestate.StatusRunning))
-	require.NoError(t, runner.fsm.Transition(finitestate.StatusReloading))
 
-	err = runner.handleReload(t.Context(), cfg)
+	err = runner.handleReload(t.Context(), &reloadReq[*mocks.Runnable]{cfg: cfg})
 	require.Error(t, err)
 	require.ErrorIs(t, err, context.Canceled,
 		"ctx.Canceled must propagate to the caller")

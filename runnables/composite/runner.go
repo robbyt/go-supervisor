@@ -46,25 +46,17 @@ type Runner[T runnable] struct {
 	runnablesMu sync.Mutex
 	currentGen  atomic.Pointer[childGen]
 
+	reloadMu     sync.Mutex // TryLock drops overlapping reloads, including while the callback runs
 	reloadCh     chan *reloadReq[T]
 	serverErrors chan error
 	logger       *slog.Logger
 }
 
-// reloadReq carries an accepted reload from Reload(ctx) into Run's event
-// loop so all FSM transitions (Reloading→Running, Reloading→Error) and any
-// child work happen single-threaded alongside Run's lifecycle transitions —
-// eliminating the Run-vs-Reload race where Run's shutdown sequence would
-// otherwise observe FSM=Reloading and trip on Reloading→Stopped (an invalid
-// transition per transitions.Typical).
-//
-// result is the result channel: Run sends the reload outcome on it (nil on
-// success, non-nil on failure) — including from drainReloadCh on Run exit,
-// which sends the abandonment sentinel — so a caller blocked on the receive
-// always unblocks with a meaningful value. The channel doubles as both the
-// completion signal and the error carrier; no shared mutable field needed.
+// An unbuffered handoff gives Run sole ownership of FSM transitions and
+// guarantees exactly one reply for each request it accepts.
 type reloadReq[T runnable] struct {
 	cfg    *Config[T]
+	err    error
 	result chan error
 }
 
@@ -83,7 +75,7 @@ func NewRunner[T runnable](
 		lc:             lifecycle.New(),
 		currentConfig:  atomic.Pointer[Config[T]]{},
 		configCallback: configCallback,
-		reloadCh:       make(chan *reloadReq[T], 1),
+		reloadCh:       make(chan *reloadReq[T]),
 		serverErrors:   make(chan error, 1),
 		logger:         logger,
 	}
@@ -126,11 +118,6 @@ func (r *Runner[T]) String() string {
 // Run starts all child runnables concurrently and monitors for completion or errors.
 // This method blocks until all child runnables are stopped or an error occurs.
 func (r *Runner[T]) Run(ctx context.Context) error {
-	// Defer order matters: drainReloadCh runs LAST so it catches any reload
-	// request that arrived after lc.done() closed DoneCh but before this
-	// function returned. lc.done() runs before drainReloadCh so DoneCh-based
-	// callers see the runner as stopped while we drain stragglers.
-	defer r.drainReloadCh()
 	done := r.lc.Started()
 	defer done()
 
@@ -158,8 +145,6 @@ func (r *Runner[T]) Run(ctx context.Context) error {
 		return err
 	}
 	runCancel()
-
-	r.drainReloadCh()
 
 	if err := r.fsm.TransitionIfCurrentState(finitestate.StatusRunning, finitestate.StatusStopping); err != nil {
 		// This error is expected if we're already stopping, so only log at debug level
@@ -202,31 +187,25 @@ func (r *Runner[T]) waitForEvent(ctx context.Context) error {
 			return nil
 		case err := <-r.serverErrors:
 			r.setStateError()
-			r.drainReloadCh()
 			stopErr := r.stopAllRunnables()
 			return fmt.Errorf("%w: %w", ErrRunnableFailed, errors.Join(err, stopErr))
 		case req := <-r.reloadCh:
-			req.result <- r.handleReload(ctx, req.cfg)
+			req.result <- r.handleReload(ctx, req)
 		}
 	}
 }
 
-// handleReload runs an accepted reload inside Run's goroutine. Reload has
-// already moved the FSM Running→Reloading; this completes the work and
-// transitions the FSM back to Running (or sets Error on real failure).
-// The membership-change vs in-place decision is made here, against the
-// runner's current config — keeping that decision on Run's side guarantees
-// it sees a consistent old/new pair. Returns the reload outcome so
-// waitForEvent owns the channel-protocol step (req.result <- err).
-//
-// Cancellation (context.Canceled / DeadlineExceeded) is treated as control
-// flow, not failure: the runner is shutting down or the caller asked to
-// abort. We try to transition back to Running so Run's subsequent
-// Stopping/Stopped sequence stays valid (Reloading→Stopped is illegal per
-// the FSM table, but Running→Stopping→Stopped is legal); if that
-// transition fails the runner is already terminal and we accept whatever
-// state it's in. The cancellation error still propagates to the caller.
-func (r *Runner[T]) handleReload(ctx context.Context, cfg *Config[T]) error {
+// handleReload runs entirely on Run's goroutine. The caller's context
+// controls admission only. Once accepted the work uses the run context.
+func (r *Runner[T]) handleReload(ctx context.Context, req *reloadReq[T]) error {
+	if err := r.fsm.Transition(finitestate.StatusReloading); err != nil {
+		return err
+	}
+	if req.err != nil {
+		r.setStateError()
+		return req.err
+	}
+	cfg := req.cfg
 	// Use the cached value directly: the new cfg is already in hand,
 	// and triggering the user-provided callback in the middle of a
 	// reload would be a surprising side effect. If no config has been
@@ -267,37 +246,6 @@ func (r *Runner[T]) handleReload(ctx context.Context, cfg *Config[T]) error {
 		return transErr
 	}
 	return nil
-}
-
-// drainReloadCh sends an abandonment error on req.result for any reload
-// request still buffered in reloadCh after Run's select loop exits. Without
-// this, a Reload caller blocked on the receive would only unblock via
-// lc.DoneCh() in its outer select — sending here makes the protocol explicit
-// and unblocks the caller's result branch deterministically.
-//
-// Also transitions the FSM Reloading→Running before sending. Run is the
-// single FSM mutator during reload, so this best-effort transition (a no-op
-// if FSM isn't Reloading) keeps the runner's subsequent Stopping/Stopped
-// transitions valid: Reloading→Stopped is not a legal transition per the FSM
-// table, but Running→Stopping→Stopped is.
-func (r *Runner[T]) drainReloadCh() {
-	for {
-		select {
-		case req := <-r.reloadCh:
-			if err := r.fsm.TransitionIfCurrentState(
-				finitestate.StatusReloading, finitestate.StatusRunning,
-			); err != nil {
-				r.logger.Debug("drainReloadCh: FSM not in Reloading", "error", err)
-			}
-			// Surface the abandonment via req.result so Reload's
-			// <-req.result branch returns a non-nil error per T3.1.
-			// Without this, an accepted-then-drained reload would
-			// silently look like success.
-			req.result <- ErrReloadAbandoned
-		default:
-			return
-		}
-	}
 }
 
 // boot launches a goroutine per child entry; the goroutines run concurrently
@@ -464,7 +412,15 @@ func (r *Runner[T]) getConfig() (*Config[T], error) {
 		return config, nil
 	}
 
-	r.logger.Debug("Loading new config via callback")
+	newConfig, err := r.loadConfig()
+	if err != nil {
+		return nil, err
+	}
+	r.setConfig(newConfig)
+	return newConfig, nil
+}
+
+func (r *Runner[T]) loadConfig() (*Config[T], error) {
 	newConfig, err := r.configCallback()
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrConfigCallback, err)
@@ -472,7 +428,5 @@ func (r *Runner[T]) getConfig() (*Config[T], error) {
 	if newConfig == nil {
 		return nil, ErrConfigCallbackNil
 	}
-
-	r.setConfig(newConfig)
 	return newConfig, nil
 }
