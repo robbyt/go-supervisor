@@ -30,7 +30,7 @@ const (
 
 type fsm interface {
 	GetState() string
-	GetStateChan(ctx context.Context) <-chan string
+	GetStateChanWithBuffer(ctx context.Context, size int) <-chan string
 	Transition(state string) error
 	TransitionIfCurrentState(state string, targetState string) error
 	SetState(state string) error

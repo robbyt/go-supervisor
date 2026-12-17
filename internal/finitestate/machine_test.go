@@ -5,11 +5,27 @@ import (
 	"log/slog"
 	"os"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestStateChanCancellationWithoutReader(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		machine, err := NewTypicalFSM(slog.Default().Handler())
+		require.NoError(t, err)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		states := machine.GetStateChan(ctx)
+		require.Len(t, states, 1)
+		require.NoError(t, machine.Transition(StatusBooting))
+		synctest.Wait() // The initial state still occupies the only output slot.
+		cancel()
+		// Leave the channel unread. synctest detects any blocked forwarder on exit.
+	})
+}
 
 func TestNew(t *testing.T) {
 	t.Parallel()

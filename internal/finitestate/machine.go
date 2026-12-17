@@ -36,27 +36,40 @@ type Machine struct {
 // provided context is canceled.
 // A 5-second broadcast timeout prevents slow consumers from blocking state updates.
 func (s *Machine) GetStateChan(ctx context.Context) <-chan string {
-	return s.getStateChanInternal(ctx, broadcast.WithTimeout(5*time.Second))
+	return s.GetStateChanWithBuffer(ctx, 1)
 }
 
-// getStateChanInternal subscribes to state changes via the broadcast manager
-// and sends the current state immediately on the returned channel.
-func (s *Machine) getStateChanInternal(ctx context.Context, opts ...broadcast.Option) <-chan string {
-	wrappedCh := make(chan string, 1)
+// GetStateChanWithBuffer delivers the current state first, then transitions.
+// A size of zero allows the first receiver to arrive after this call returns.
+func (s *Machine) GetStateChanWithBuffer(ctx context.Context, size int) <-chan string {
+	wrappedCh := make(chan string, size)
 
-	userCh, err := s.broadcastManager.GetStateChan(ctx, opts...)
+	userCh, err := s.broadcastManager.GetStateChan(ctx, broadcast.WithTimeout(5*time.Second))
 	if err != nil {
 		close(wrappedCh)
 		return wrappedCh
 	}
 
 	currentState := s.GetState()
-	wrappedCh <- currentState
+	if size > 0 {
+		wrappedCh <- currentState
+	}
 
 	go func() {
 		defer close(wrappedCh)
+		if size == 0 {
+			select {
+			case wrappedCh <- currentState:
+			case <-ctx.Done():
+				return
+			}
+		}
 		for state := range userCh {
-			wrappedCh <- state
+			select {
+			case wrappedCh <- state:
+			case <-ctx.Done():
+				return
+			}
 		}
 	}()
 

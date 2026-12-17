@@ -3,12 +3,31 @@ package httpcluster
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 
 	"github.com/robbyt/go-supervisor/internal/finitestate"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
+
+func TestStateChanBufferSize(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, size := range []int{0, 5, 20} {
+			r, err := NewRunner(WithStateChanBufferSize(size))
+			require.NoError(t, err)
+			for _, subscribe := range []func(context.Context) <-chan string{r.GetStateChan, r.GetStateChanWithTimeout} {
+				ctx, cancel := context.WithCancel(t.Context())
+				states := subscribe(ctx)
+				require.Equal(t, size, cap(states))
+				require.Equal(t, finitestate.StatusNew, <-states)
+				cancel()
+				_, open := <-states
+				require.False(t, open)
+			}
+		}
+	})
+}
 
 func TestGetState(t *testing.T) {
 	t.Parallel()
@@ -111,8 +130,8 @@ func (m *MockFSMForStateError) GetState() string {
 	return args.String(0)
 }
 
-func (m *MockFSMForStateError) GetStateChan(ctx context.Context) <-chan string {
-	args := m.Called(ctx)
+func (m *MockFSMForStateError) GetStateChanWithBuffer(ctx context.Context, size int) <-chan string {
+	args := m.Called(ctx, size)
 	return args.Get(0).(<-chan string)
 }
 
