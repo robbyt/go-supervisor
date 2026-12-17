@@ -45,11 +45,13 @@ func NewRouteFromHandlerFunc(
 	if handler == nil {
 		return nil, errors.New("handler cannot be nil")
 	}
-	h := func(rp *RequestProcessor) {
+	// The caller may reuse the middleware slice, including its spare capacity.
+	chain := make([]HandlerFunc, len(middlewares)+1)
+	copy(chain, middlewares)
+	chain[len(middlewares)] = func(rp *RequestProcessor) {
 		handler.ServeHTTP(rp.Writer(), rp.Request())
 	}
-	middlewares = append(middlewares, h)
-	return newRoute(name, path, middlewares...)
+	return newRoute(name, path, chain...)
 }
 
 // ServeHTTP adapts the route to work with standard http.Handler
