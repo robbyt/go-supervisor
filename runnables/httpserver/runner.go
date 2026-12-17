@@ -192,7 +192,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	if err != nil {
 		// A termination signal can cancel the probe while the supervisor
 		// is waiting for startup. boot has already removed the instance.
-		if errors.Is(err, ErrServerBoot) && errors.Is(err, runCtx.Err()) {
+		if canceledBoot(runCtx, err) {
 			return r.fsm.SetState(finitestate.StatusStopped)
 		}
 		r.setStateError()
@@ -273,7 +273,7 @@ func (r *Runner) handleReload(ctx context.Context, req *reloadReq) error {
 	if err := r.executeReload(ctx, req.cfg); err != nil {
 		// Only cancellation of the run context during replacement boot
 		// is a clean stop. Internal drain and readiness timeouts are failures.
-		if errors.Is(err, ErrServerBoot) && errors.Is(err, ctx.Err()) {
+		if canceledBoot(ctx, err) {
 			// Typical has no Reloading -> Stopping edge. Going through
 			// Running would announce readiness with no live server.
 			if stopErr := r.fsm.SetState(finitestate.StatusStopping); stopErr != nil {
@@ -354,6 +354,12 @@ func (r *Runner) serverReadinessProbe(ctx context.Context, addr string, inst *se
 	}
 }
 
+// Only a cleanly drained boot may turn parent cancellation into a clean exit.
+func canceledBoot(ctx context.Context, err error) bool {
+	return ctx.Err() != nil && errors.Is(err, ctx.Err()) && errors.Is(err, ErrServerBoot) &&
+		!errors.Is(err, ErrGracefulShutdown) && !errors.Is(err, ErrGracefulShutdownTimeout)
+}
+
 func (r *Runner) boot(ctx context.Context) error {
 	originalCfg, err := r.getConfig()
 	if err != nil {
@@ -408,8 +414,8 @@ func (r *Runner) boot(ctx context.Context) error {
 
 	// Verify server is ready to accept connections
 	if err := r.serverReadinessProbe(ctx, listenAddr, inst); err != nil {
-		if err := r.stopServer(ctx); err != nil {
-			r.logger.Warn("Error stopping server", "error", err)
+		if stopErr := r.stopServer(ctx); stopErr != nil {
+			err = errors.Join(err, stopErr)
 		}
 		return fmt.Errorf("%w: %w", ErrServerBoot, err)
 	}

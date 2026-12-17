@@ -394,6 +394,23 @@ func TestRunCanceledDuringBoot(t *testing.T) {
 	require.Nil(t, server.instance.Load())
 }
 
+func TestCanceledBootReportsCleanupFailure(t *testing.T) {
+	cfg := createReloadTestConfig(t, "127.0.0.1:0", "/", time.Second)
+	cfg.ServerCreator = func(string, http.Handler, *Config) HttpServer {
+		return &mockHttpServer{listenAndServeErr: http.ErrServerClosed, shutdownErr: assert.AnError}
+	}
+	server, err := NewRunner(WithConfig(cfg))
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	err = server.Run(ctx)
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, err, assert.AnError)
+	require.ErrorIs(t, err, ErrGracefulShutdown)
+	require.Equal(t, finitestate.StatusError, server.GetState())
+	require.Nil(t, server.instance.Load())
+}
+
 func TestWaitForEventReturnsOnContextCancel(t *testing.T) {
 	t.Parallel()
 
