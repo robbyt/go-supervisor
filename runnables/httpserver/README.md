@@ -1,107 +1,47 @@
-# HTTP Server Runnable
+# HTTP server runner
 
-An HTTP server that integrates with go-supervisor for lifecycle management.
+The [HTTP example](../../examples/http/main.go) builds routes, adds middleware and runs the server under a supervisor. From the repository root, start the example and visit [the status route](http://127.0.0.1:8080/status).
 
-## Why Use This?
-
-When a process receives a termination signal, it needs to stop accepting new connections while allowing in-flight requests to complete. This package provides an HTTP server that:
-
-- Integrates with go-supervisor's shutdown coordination
-- Reloads configuration without dropping connections
-- Reports its internal state for monitoring
-
-## Basic Usage
-
-```go
-package main
-
-import (
-    "context"
-    "fmt"
-    "net/http"
-    "time"
-
-    "github.com/robbyt/go-supervisor"
-    "github.com/robbyt/go-supervisor/runnables/httpserver"
-)
-
-func main() {
-    // Create HTTP handlers
-    indexHandler := func(w http.ResponseWriter, r *http.Request) {
-        fmt.Fprintf(w, "Welcome to the home page!")
-    }
-    
-    statusHandler := func(w http.ResponseWriter, r *http.Request) {
-        fmt.Fprintf(w, "Status: OK")
-    }
-    
-    // Create routes from standard HTTP handlers
-    indexRoute, _ := httpserver.NewRouteFromHandlerFunc("index", "/", indexHandler)
-    statusRoute, _ := httpserver.NewRouteFromHandlerFunc("status", "/status", statusHandler)
-    
-    routes := httpserver.Routes{*indexRoute, *statusRoute}
-    
-    // Create config callback
-    configCallback := func() (*httpserver.Config, error) {
-        return httpserver.NewConfig(":8080", routes, httpserver.WithDrainTimeout(5*time.Second))
-    }
-    
-    // Create HTTP server runner
-    hRunner, _ := httpserver.NewRunner(
-        httpserver.WithConfigCallback(configCallback),
-    )
-    
-    // create a supervisor instance and add the runner
-    ctx, cancel := context.WithCancel(context.Background())
-    defer cancel()
-    super, _ := supervisor.New(
-        supervisor.WithRunnables(hRunner),
-        supervisor.WithContext(ctx),
-    )
-    
-    // blocks until the supervisor receives a signal
-    if err := super.Run(); err != nil {
-        // Handle error appropriately
-        panic(err)
-    }
-}
+```sh
+go run ./examples/http
 ```
+
+Import `github.com/robbyt/go-supervisor/runnables/httpserver` for the server and `github.com/robbyt/go-supervisor/supervisor` for the supervisor. Pass `httpserver.WithConfig(cfg)` for a fixed configuration or `httpserver.WithConfigCallback(load)` to load the initial configuration during construction and refresh it on reload.
+
+## Address and request context
+
+To let the OS choose a port, configure the default server with `127.0.0.1:0`. Wait for `runner.IsReady()`, then call `runner.ListenAddr()` to find the assigned address. Read it again after a restart. A custom server that implements only `ListenAndServe` and `Shutdown` needs a fixed address that the runner can probe.
+
+`WithRequestContext(ctx)` supplies request values to the default server. Its values take precedence over values from `Run` when keys overlap. Deadlines and cancellation follow the run context. Canceling the context passed to `Reload` after dispatch leaves the replacement running.
+
+## Reload and recovery
+
+The supervisor requests a reload on `SIGHUP`. Call `runner.Reload(ctx)` directly when you need the result. Calls outside `Running` and overlapping requests return without starting new work. If shutdown completes while the callback is loading configuration, a pending request can return `ErrReloadAbandoned`. Once the run loop accepts a request, the caller waits for its result.
+
+An equal configuration leaves the server in place. `Config.Equal` compares the address, timeouts, route names and paths, and request context. Use the same context across reloads to avoid unintended restarts. Give a route a new name when changing only its handler or middleware. The comparison skips the server factory.
+
+**Every unequal configuration causes a restart.** The old listener closes before the replacement starts, so new connections may fail during the change. In-flight requests have up to `WithDrainTimeout` to finish. A drain timeout stops the wait and may leave handlers finishing in the background.
+
+- A callback error leaves the old server serving, sets the state to `Error` and makes `IsReady()` false. Stop the runner before replacing it.
+- A failed drain or replacement boot leaves no active instance. Both `Reload` and `Run` report the failure. Correct the problem and construct a fresh runner.
+
+Monitor state changes with `runner.GetStateChan(ctx)`. For configuration details see the [configuration options](config.go) and [runner options](options.go).
 
 ## Middleware
 
 The HTTP server uses a middleware pattern where handlers process requests in a chain. Middleware can intercept requests, modify responses, or abort processing.
 
-### Why Middleware Order Matters
+### Middleware order
 
-Middleware forms a processing pipeline where each step can affect subsequent steps. The order determines both request flow (first → last) and response flow (last → first).
-
-```go
-// Recovery must be first to catch panics from all subsequent middleware
-// Headers set early ensure they're present even if later middleware fails
-// Logging captures the actual request after security filtering
-// Content headers set last prevent handlers from overriding them
-
-import (
-    "github.com/robbyt/go-supervisor/runnables/httpserver/middleware/recovery"
-    "github.com/robbyt/go-supervisor/runnables/httpserver/middleware/headers"
-    "github.com/robbyt/go-supervisor/runnables/httpserver/middleware/logger"
-)
-
-middlewares := []httpserver.HandlerFunc{
-    recovery.New(lgr),        // Catches panics - must wrap everything
-    headers.Security(),       // Security headers - always applied
-    logger.New(lgr),          // Logs what actually gets processed
-    headers.JSON(),           // Sets content type - easily overridden
-}
-```
+Each route owns its middleware slice. The first middleware runs before the rest and resumes last when it calls `Next()`. Put recovery first to catch panics in later handlers. Set headers before downstream code writes a response. See the [headers example](../../examples/headers_middleware/main.go) and [custom middleware example](../../examples/custom_middleware/main.go).
 
 ### Creating Custom Middleware
 
-Middleware functions receive a `RequestProcessor` that controls the middleware chain. Each middleware **must** call either `Next()` or `Abort()`.
+Middleware functions receive a `RequestProcessor`. Call `Next()` to run the remaining handlers before continuing, or call `Abort()` and return to skip them. Returning without either call lets the chain continue.
 
 #### Two-Phase Execution
 
-Middleware runs in two phases:
+Middleware can do work in both phases of the request.
 - **Request phase**: Code before `Next()` - runs while processing the incoming request
 - **Response phase**: Code after `Next()` - runs after the final handler and all subsequent middleware complete
 
@@ -110,13 +50,13 @@ func New() httpserver.HandlerFunc {
     return func(rp *httpserver.RequestProcessor) {
         // REQUEST PHASE: Runs before handler
         start := time.Now()
-        
+
         // Continue to next middleware/handler
         rp.Next()
-        
+
         // RESPONSE PHASE: Runs after handler completes
         duration := time.Since(start)
-        rp.Writer().Header().Set("X-Process-Time", duration.String())
+        slog.Debug("Request complete", "duration", duration)
     }
 }
 ```
@@ -128,7 +68,7 @@ func New() httpserver.HandlerFunc {
 
 #### When to Abort
 
-Use `Abort()` when requests should not continue processing:
+Use `Abort()` to prevent a rejected request from reaching the handler.
 
 ```go
 func AuthMiddleware(requiredRole string) httpserver.HandlerFunc {
@@ -143,13 +83,9 @@ func AuthMiddleware(requiredRole string) httpserver.HandlerFunc {
 }
 ```
 
-#### Example: Metrics Middleware
+#### Metrics middleware
 
-There is no built-in metrics middleware — observability backends vary
-(Prometheus, OpenTelemetry, Datadog, statsd, slog, etc.) and the middleware
-contract is just `httpserver.HandlerFunc`, so a 10-line closure is all you
-need. Capture timing in the request phase, record what you care about in the
-response phase, and plug in whatever backend you use:
+Capture timing around `Next()` and send it to your metrics backend. The following example uses a small `Recorder` interface.
 
 ```go
 // Recorder is whatever your metrics backend exposes — a Prometheus
@@ -182,77 +118,7 @@ API your backend provides directly.
 - `Writer()` - Access the enhanced response writer
 - `IsAborted()` - Check if processing was aborted by earlier middleware
 
-The `ResponseWriter` extends `http.ResponseWriter` with:
+The response writer also tracks the response status and size.
 - `Status()` - Get the HTTP status code after writing
-- `Size()` - Get the number of bytes written  
+- `Size()` - Get the number of bytes written
 - `Written()` - Check if response has been written
-
-## Configuration Reloading
-
-The server implements hot reloading for configuration changes. When the supervisor receives SIGHUP or `Reload()` is called, the server:
-
-1. Fetches new configuration via the callback
-2. Updates routes without dropping connections
-3. Restarts the server only if the listen address changes
-
-Configuration changes take effect without dropping existing connections.
-
-## State Monitoring
-
-The server reports its lifecycle state through the `Stateable` interface. States progress through:
-
-"New" -> "Booting" -> "Running" -> "Stopping" -> "Stopped"
-
-Error states can occur at any point. Monitor state changes to coordinate with other services or implement health checks:
-
-```go
-stateChan := runner.GetStateChan(ctx)
-go func() {
-    for state := range stateChan {
-        fmt.Printf("HTTP server state: %s\n", state)
-    }
-}()
-```
-
-## Configuration Options
-
-The server supports various timeouts and custom server creation:
-
-```go
-// Basic configuration with defaults
-config, _ := httpserver.NewConfig(":8080", routes)
-
-// Custom timeouts
-config, _ := httpserver.NewConfig(
-    ":8080",
-    routes,
-    httpserver.WithDrainTimeout(10*time.Second),  // Graceful shutdown period
-    httpserver.WithReadTimeout(30*time.Second),   // Prevent slow clients
-    httpserver.WithWriteTimeout(30*time.Second),  // Prevent slow writes
-    httpserver.WithIdleTimeout(2*time.Minute),    // Clean up idle connections
-)
-
-// Custom server for TLS or HTTP/2
-customServerCreator := func(addr string, handler http.Handler, cfg *httpserver.Config) httpserver.HttpServer {
-    return &http.Server{
-        Addr:         addr,
-        Handler:      handler,
-        ReadTimeout:  cfg.ReadTimeout,
-        WriteTimeout: cfg.WriteTimeout,
-        IdleTimeout:  cfg.IdleTimeout,
-        TLSConfig:    &tls.Config{
-            MinVersion: tls.VersionTLS12,
-        },
-    }
-}
-
-config, _ := httpserver.NewConfig(
-    ":8443",
-    routes,
-    httpserver.WithServerCreator(customServerCreator),
-)
-```
-
-## Examples
-
-See `examples/http/` or `examples/custom_middleware/` for usage examples.

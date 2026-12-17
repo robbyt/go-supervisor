@@ -1,170 +1,37 @@
-# Composite Runner
+# Composite runner
 
-The Composite Runner manages multiple runnables as a single logical unit. This "runnable" implements several `go-supervisor` core interfaces: `Runnable`, `Reloadable`, and `Stateable`.
+A composite manages a group of `supervisor.Runnable` children as one service. It implements `supervisor.Runnable`, `supervisor.Reloadable` and `supervisor.Stateable`.
 
-## Features
+The [worker example](../../examples/composite/main.go) groups two periodic jobs. From the repository root, run the example and send the worker process `SIGHUP` to change both intervals.
 
-- Group and manage multiple runnables as a single service (all the same type)
-- Provide individual configuration for each runnable or shared configuration (with hot-reload)
-- Support dynamic membership changes during reloads (sub-runnables can be added or removed)
-- Propagate errors from child runnables to the supervisor
-- Monitor state of individual child runnables
-- Manage configuration updates to the sub-runnables with a callback function
-
-## Quick Start Example
-
-```go
-// Create runnable entries with their configs
-entries := []composite.RunnableEntry[*myapp.SomeRunnable]{
-    {Runnable: runnable1, Config: map[string]any{"timeout": 10 * time.Second}},
-    {Runnable: runnable2, Config: map[string]any{"maxConnections": 100}},
-}
-
-// Define a config callback, used for dynamic membership changes and reloads
-configCallback := func() (*composite.Config[*myapp.SomeRunnable], error) {
-    return composite.NewConfig("MyRunnableGroup", entries)
-}
-
-// Create a composite runner
-runner, err := composite.NewRunner(
-    composite.WithConfigCallback(configCallback),
-)
-if err != nil {
-    log.Fatalf("Failed to create runner: %v", err)
-}
-
-// Load the composite runner into a supervisor
-super, err := supervisor.New(supervisor.WithRunnables(runner))
-if err != nil {
-    log.Fatalf("Failed to create supervisor: %v", err)
-}
-
-if err := super.Run(); err != nil {
-    log.Fatalf("Supervisor failed: %v", err)
-}
+```sh
+go run ./examples/composite
 ```
 
-### Shared Configuration Example
+## Configure the group
 
-When all runnables share the same configuration:
+Pass a configuration callback directly to `composite.NewRunner(configCallback)`. The runner calls it at startup and on reload. Return the complete desired membership using `composite.NewConfig(name, entries)` for per-child settings or `composite.NewConfigFromRunnables(name, children, sharedConfig)` for shared settings.
 
-```go
-runnables := []*myapp.SomeRunnable{runnable1, runnable2, runnable3}
-configCallback := func() (*composite.Config[*myapp.SomeRunnable], error) {
-    return composite.NewConfigFromRunnables(
-        "MyRunnableGroup",
-        runnables,
-        map[string]any{"timeout": 30 * time.Second},
-    )
-}
-runner, err := composite.NewRunner(
-    composite.WithConfigCallback(configCallback),
-)
-```
+Initialize each new child with its starting configuration. The composite passes `RunnableEntry.Config` to retained children that support configuration updates.
 
-## Dynamic Configuration
+Start the group with `runner.Run(ctx)`, or register it with `supervisor.WithRunnables(runner)` and pass the parent context to `supervisor.WithContext(ctx)`. The composite launches children concurrently. `runner.IsReady()` reports that the group has entered `Running`. Individual children may still be starting.
 
-The config callback function provides the configuration for the Composite Runner:
+## Change membership
 
-- Returns the current configuration when requested
-- Called during initialization and reloads
-- Used to determine if runnable membership has changed
-- Should return quickly as it may be called frequently
+**Return the same child pointers to keep workers running.** The composite matches comparable runnable values by Go equality, one occurrence at a time. A new pointer with the same `String()` name is a replacement. Non-comparable runnable values are treated as replacements on every reload.
 
-```go
-// Example config callback that loads from file
-configCallback := func() (*composite.Config[*myapp.SomeRunnable], error) {
-    // Read config from file or other source
-    config, err := loadConfigFromFile("config.json")
-    if err != nil {
-        return nil, err
-    }
-    
-    // Create entries based on loaded config
-    var entries []composite.RunnableEntry[*myapp.SomeRunnable]
-    for name, cfg := range config.Services {
-        runnable := getOrCreateRunnable(name)
-        entries = append(entries, composite.RunnableEntry[*myapp.SomeRunnable]{
-            Runnable: runnable,
-            Config:   cfg,
-        })
-    }
-    
-    return composite.NewConfig("MyServices", entries)
-}
-```
+The composite cancels and stops removed children concurrently and waits for their `Run` methods to return before launching additions. A replacement can therefore leave a gap in service. Retained children continue running, even when their order changes. See the [membership example](../../examples/composite/reload_membership_test.go).
 
-## ReloadableWithConfig Interface
+`runner.GetChildStates()` uses `String()` as the map key and returns `"unknown"` for children without `supervisor.Stateable`. Duplicate display names are allowed, but only the last entry for a name appears in this map.
 
-Implement the `ReloadableWithConfig` interface to receive type-specific configuration updates:
+## Reload retained children
 
-```go
-type ConfigurableRunnable struct {
-    timeout time.Duration
-    // other fields
-}
+Call `runner.Reload(ctx)` with a non-nil context. Overlapping calls and calls outside `Running` are ignored. The caller's context can cancel a request before the run loop accepts it. The callback itself takes no context, so keep it short. If the group stops before accepting a pending request, the caller can receive `composite.ErrReloadAbandoned`.
 
-// Run implements the Runnable interface
-func (r *ConfigurableRunnable) Run(ctx context.Context) error {
-    // implementation
-}
+Once accepted, the reload uses the group's run context and the caller waits for the result. After applying membership changes, the runner visits retained children in the new configuration order.
 
-// Stop implements the Runnable interface
-func (r *ConfigurableRunnable) Stop() {
-    // implementation
-}
+- A child implementing `composite.ReloadableWithConfig` receives `ReloadWithConfig(ctx context.Context, config any)`. This method returns no error. The [example worker](../../examples/composite/worker.go) validates and queues the new settings.
+- Otherwise, a child implementing `supervisor.Reloadable` receives `Reload(ctx)`. The composite joins errors from these calls and returns them to the caller.
+- Other children keep running with their existing settings.
 
-// ReloadWithConfig receives configuration updates during reloads
-func (r *ConfigurableRunnable) ReloadWithConfig(config any) {
-    if cfg, ok := config.(map[string]any); ok {
-        if timeout, ok := cfg["timeout"].(time.Duration); ok {
-            r.timeout = timeout
-        }
-        // Handle other config parameters
-    }
-}
-```
-
-The Composite Runner will prioritize calling `ReloadWithConfig` over the standard `Reload()` method when a runnable implements both.
-
-## Monitoring Child States
-
-Monitor the states of individual child runnables:
-
-```go
-// Get a map of all child runnable states
-states := compositeRunner.GetChildStates()
-
-// Log the current state of each runnable
-for name, state := range states {
-    logger.Infof("Service %s is in state %s", name, state)
-}
-
-// Check if a specific service is ready
-if states["database"] == "running" {
-    // Database service is ready
-}
-```
-
-## Managing Lifecycle
-
-The Composite Runner coordinates the lifecycle of all contained runnables:
-
-- Starts runnables concurrently (completion order is not guaranteed)
-- Stops runnables concurrently (completion order is not guaranteed)
-- Propagates errors from any child runnable
-- Handles clean shutdown when context is canceled
-- Manages state transitions (New → Booting → Running → Stopping → Stopped)
-
-## Best Practices
-
-- **Unique Identifiers**: Ensure each runnable's `String()` method returns a consistent, unique identifier
-- **Stateful Configuration**: Store your latest configuration for reuse if the config source becomes temporarily unavailable
-- **Error Handling**: Check errors returned from `Run()` to detect failures in any child runnable
-- **Context Management**: Pass a cancellable context to `Run()` for controlled shutdown
-- **Membership Changes**: Be aware that changes in membership will cause all runnables to restart
-- **Type Safety**: Use the same concrete type for all runnables in a composite to leverage Go's type system
-
----
-
-See the [examples directory](../examples/composite/) for complete working examples.
+A reload failure does not undo membership changes already applied. Check the returned error and watch `runner.GetStateChan(ctx)`. To shut down, cancel the run context or call `runner.Stop()`. The composite waits for its children to stop.

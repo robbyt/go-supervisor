@@ -171,6 +171,12 @@ Capabilities are detected by interface assertion — implement only what you nee
   runnable whose `Stop()` overruns the remaining budget is abandoned (logged
   warning). `0` disables the deadline.
 
+### Startup and shutdown
+
+The supervisor launches services in order and waits for each readiness check before launching the next service. `SIGINT`, `SIGTERM` and parent cancellation interrupt that wait. Shutdown cancels the shared context and calls `Stop()` in reverse order on the services it launched. Check the error returned by `Run()`. It includes startup or runtime failures and cleanup errors reported before the shutdown deadline.
+
+`ReloadAll()` returns immediately when no services implement `Reloadable`. Otherwise it waits for the manager to accept the request or for cancellation. Closing a reload trigger channel retires just that sender.
+
 ## Advanced Usage
 
 ### Implementing a Reloadable Service
@@ -208,13 +214,9 @@ func (s *ConfigurableService) Reload(ctx context.Context) error {
 
 ## Example Runnables
 
-The package includes the following runnable implementations:
-
-- **HTTP Server**: A configurable HTTP server with routing and middleware support (`runnables/httpserver`)
-- **Composite**: A container for managing multiple Runnables using generics (`runnables/composite`)
-- **HTTP Cluster**: Dynamic management of multiple HTTP servers with hot-reload support using channel-based configuration (`runnables/httpcluster`)
-
-Each runnable has its own documentation in its directory (e.g., `runnables/httpserver/README.md`).
+- The [HTTP server](runnables/httpserver/README.md) supports routes, middleware and configuration reloads.
+- The [composite runner](runnables/composite/README.md) manages a group of services and updates its membership.
+- The [HTTP cluster](runnables/httpcluster/README.md) accepts the full desired set of servers over a channel.
 
 ## Testing
 

@@ -11,7 +11,7 @@ type Option func(*Runner)
 // For example, to use a custom JSON handler with debug level:
 //
 //	handler := slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug})
-//	runner, err := httpserver.NewRunner(ctx, httpserver.WithConfigCallback(configCallback), httpserver.WithLogHandler(handler))
+//	runner, err := httpserver.NewRunner(httpserver.WithConfigCallback(configCallback), httpserver.WithLogHandler(handler))
 func WithLogHandler(handler slog.Handler) Option {
 	return func(r *Runner) {
 		if handler != nil {
