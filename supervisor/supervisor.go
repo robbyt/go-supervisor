@@ -58,6 +58,9 @@ type PIDZero struct {
 	cancel             context.CancelFunc
 	signalListenerOnce sync.Once
 	shutdownOnce       sync.Once
+	launchMu           sync.Mutex // serializes wg registration and the shutdown snapshot
+	launched           int        // length of the launched prefix of runnables
+	shuttingDown       bool
 	subscribeSignals   []os.Signal
 	reloadListener     chan struct{}
 	stateSubscribers   sync.Map
@@ -226,6 +229,71 @@ func (p *PIDZero) Run() error {
 	defer func() {
 		p.logger.Info("Goodbye!")
 	}()
+	err := p.run()
+	p.Shutdown()
+
+	// All joined services have reported their errors. A service abandoned at
+	// the deadline can still send later, so never close or block on this channel.
+	n := len(p.errorChan)
+	if n == 0 {
+		return err
+	}
+	errs := make([]error, 1, n+1)
+	errs[0] = err
+	for range n {
+		errs = append(errs, <-p.errorChan)
+	}
+	return errors.Join(errs...)
+}
+
+func (p *PIDZero) run() error {
+	for i, r := range p.runnables {
+		if i > 0 {
+			// Catch a signal queued as the previous readiness check completed.
+			select {
+			case sig := <-p.signalChan:
+				p.handleSignal(sig)
+			default:
+			}
+		}
+		if !p.launch(r) {
+			return nil
+		}
+		if ready, ok := r.(Readiness); ok {
+			if err := p.blockUntilRunnableReady(ready); err != nil {
+				if err == p.ctx.Err() { //nolint:errorlint // Only the supervisor's own cancellation is a clean exit.
+					return nil
+				}
+				return err
+			}
+		}
+	}
+	return p.reap()
+}
+
+// launch registers Run before Shutdown can snapshot the launched prefix or
+// wait on the group. No lock is held across a readiness check or Stop call.
+func (p *PIDZero) launch(r Runnable) bool {
+	p.launchMu.Lock()
+	defer p.launchMu.Unlock()
+	if p.shuttingDown || (p.launched > 0 && p.ctx.Err() != nil) {
+		return false
+	}
+	if p.launched == 0 {
+		// Preserve the first launch even for a pre-canceled parent context.
+		p.startManagers()
+	}
+	p.launched++
+	p.wg.Go(func() {
+		if err := p.startRunnable(r); err != nil {
+			p.logger.Error("Runnable exited with error", "runnable", r, "error", err)
+			p.errorChan <- err
+		}
+	})
+	return true
+}
+
+func (p *PIDZero) startManagers() {
 	p.listenForSignals()
 
 	if len(p.reloadables) > 0 {
@@ -247,62 +315,6 @@ func (p *PIDZero) Run() error {
 			break
 		}
 	}
-
-	// Start each service in sequence
-	for i, r := range p.runnables {
-		// From iter 1 onwards, honor cancellation before spawning so a
-		// mid-startup cancel (parent ctx, ShutdownSender firing, SIGTERM
-		// during boot) closes the gap between iterations. The first
-		// iteration always spawns: if ctx is pre-cancelled, the runnable
-		// observes it via runCtx and exits, then Shutdown reaps via
-		// reverse-order Stop.
-		if i > 0 && p.ctx.Err() != nil {
-			p.logger.Debug("Context canceled before spawning next runnable", "runnable", r)
-			p.Shutdown()
-			return nil
-		}
-
-		p.wg.Go(func() {
-			err := p.startRunnable(r)
-			if err != nil {
-				p.logger.Error("Runnable exited with error", "runnable", r, "error", err)
-				p.errorChan <- err
-			}
-		})
-
-		// If this Runnable implements Readiness, block here until IsReady()
-		// returns true (or startup deadline fires). The startup gate cares
-		// about readiness, not state-reporting — Stateable is unrelated.
-		if ready, ok := r.(Readiness); ok {
-			err := p.blockUntilRunnableReady(ready)
-			if err != nil {
-				// Ctx-cancellation is a clean shutdown trigger, not a
-				// runnable failure — match reap's nil return.
-				if p.ctx.Err() != nil {
-					p.logger.Debug("Context canceled while waiting for runnable", "runnable", r)
-					p.Shutdown()
-					return nil
-				}
-				p.logger.Error("Failed to start runnable", "runnable", r, "error", err)
-				p.Shutdown()
-				return err
-			}
-		} else {
-			p.logger.Debug("Runnable does not implement Readiness, continuing", "runnable", r)
-		}
-
-		// Honor cancellation between iterations so a mid-startup cancel
-		// (e.g. ShutdownSender firing, parent ctx) doesn't keep spawning
-		// later runnables against an already-cancelled ctx.
-		if p.ctx.Err() != nil {
-			p.logger.Debug("Context canceled during startup")
-			p.Shutdown()
-			return nil
-		}
-	}
-
-	// Begin reaping process to monitor signals and errors
-	return p.reap()
 }
 
 // blockUntilRunnableReady polls the Readiness gate until the runnable
@@ -312,55 +324,31 @@ func (p *PIDZero) blockUntilRunnableReady(r Readiness) error {
 	startupCtx, cancel := context.WithTimeout(p.ctx, p.startupTimeout)
 	defer cancel()
 
-	timeout := p.startupInitial
-	ticker := time.NewTicker(timeout)
-	defer ticker.Stop()
-
-	logger := p.logger.With("runnable", r)
-	time.Sleep(timeout) // Initial delay before checking the runnable state
-
+	delay := p.startupInitial
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
 	for {
-		if r.IsReady() {
-			logger.Debug("Runnable is ready")
-			return nil
-		}
-
-		logger.Debug(
-			"Waiting for runnable to start",
-			"retryIn",
-			timeout,
-			"deadline",
-			p.startupTimeout,
-		)
 		select {
 		case err := <-p.errorChan:
 			return err
+		case sig := <-p.signalChan:
+			p.handleSignal(sig)
 		case <-startupCtx.Done():
-			// startupCtx derives from p.ctx, so when p.ctx is cancelled
-			// both Done() channels fire and select picks randomly. Prefer
-			// the cancellation error over a misleading "timeout" wrap so
-			// callers see the true cause.
-			if p.ctx.Err() != nil {
-				logger.Debug("Context canceled while waiting for runnable to start")
-				return p.ctx.Err()
+			if err := p.ctx.Err(); err != nil {
+				return err
 			}
 			return fmt.Errorf("timeout waiting for runnable to start: %w", startupCtx.Err())
-		case <-p.ctx.Done():
-			logger.Debug("Context canceled while waiting for runnable to start")
-			return p.ctx.Err()
-		case <-ticker.C:
-			// continue waiting, adding an exponential backoff
+		case <-timer.C:
 			if r.IsReady() {
-				logger.Debug("Runnable is ready")
 				return nil
 			}
-			timeout = timeout * 2
-			ticker.Reset(timeout)
+			delay *= 2
+			timer.Reset(delay)
 		}
 	}
 }
 
-// Shutdown stops all runnables in reverse initialization order and waits for
+// Shutdown stops launched runnables in reverse initialization order and waits for
 // their goroutines to complete. The configured shutdown timeout is the TOTAL
 // wall-clock budget for the entire shutdown, shared between per-runnable
 // Stop() calls and the final wait for goroutines. If a runnable's Stop()
@@ -376,6 +364,10 @@ func (p *PIDZero) Shutdown() {
 	p.shutdownOnce.Do(func() {
 		shutdownStart := time.Now()
 		p.logger.Info("Graceful shutdown has been initiated...")
+		p.launchMu.Lock()
+		p.shuttingDown = true
+		launched := p.launched
+		p.launchMu.Unlock()
 		signal.Stop(p.signalChan) // stop listening for new signals
 
 		// Cancel first so runnables watching runCtx can start teardown
@@ -391,7 +383,7 @@ func (p *PIDZero) Shutdown() {
 
 		// Stop each runnable in reverse order. Each Stop() runs in its own
 		// goroutine so we can bound it by the remaining budget.
-		for i := len(p.runnables) - 1; i >= 0; i-- {
+		for i := launched - 1; i >= 0; i-- {
 			r := p.runnables[i]
 
 			if stateable, ok := r.(Stateable); ok {
@@ -520,48 +512,38 @@ func (p *PIDZero) startRunnable(r Runnable) error {
 	runCtx, cancel := context.WithCancel(p.ctx)
 	defer cancel()
 
-	// Run the runnable with the child context
+	// Bare context errors represent normal cancellation. A wrapped timeout
+	// can be a service's own failed cleanup, even when runCtx is canceled.
 	err := r.Run(runCtx)
-	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			// Filter out expected cancellation errors
-			p.logger.Debug("Runnable stopped gracefully", "reason", err, "runnable", r)
-			return nil
-		}
-
-		return err
+	if err == context.Canceled || err == context.DeadlineExceeded { //nolint:errorlint // Preserve wrapped and joined failures.
+		return nil
 	}
-	return nil
+	return err
 }
 
-// reap listens indefinitely for errors or OS signals and handles them appropriately.
-func (p *PIDZero) reap() error {
-	p.logger.Debug("Starting reap...")
+func (p *PIDZero) handleSignal(sig os.Signal) {
+	switch sig {
+	case syscall.SIGINT, syscall.SIGTERM:
+		p.cancel()
+	case syscall.SIGHUP:
+		if len(p.reloadables) > 0 && p.ctx.Err() == nil {
+			go p.ReloadAll()
+		}
+	default:
+		p.logger.Debug("Unhandled signal received", "signal", sig)
+	}
+}
 
+// reap waits for a termination signal, cancellation, or the first service error.
+func (p *PIDZero) reap() error {
 	for {
 		select {
 		case err := <-p.errorChan:
-			// A service returned an error; initiate shutdown
-			p.logger.Debug("Error from runnable", "error", err)
-			p.Shutdown()
-			return err // exit reap loop and return error
+			return err
 		case <-p.ctx.Done():
-			p.logger.Debug("Supervisor context canceled")
-			p.Shutdown()
-			return nil // exit reap loop
+			return nil
 		case sig := <-p.signalChan:
-			switch sig {
-			case syscall.SIGINT, syscall.SIGTERM:
-				p.logger.Debug("Received signal", "signal", sig)
-				p.Shutdown()
-				return nil // exit reap loop
-			case syscall.SIGHUP: // Reload runnables on SIGHUP
-				p.logger.Debug("Received signal", "signal", sig)
-				go p.ReloadAll()
-				continue // keep on reaping!
-			default:
-				p.logger.Debug("Unhandled signal received", "signal", sig)
-			}
+			p.handleSignal(sig)
 		}
 	}
 }
