@@ -40,7 +40,59 @@ func (s *syncBuffer) String() string {
 	return s.buf.String()
 }
 
-// TestPIDZero_ReloadManager tests the reload manager functionality.
+func TestReloadAllWithoutTargets(t *testing.T) {
+	// Expose just Runnable, hiding the mock's Reload method.
+	service := mocks.NewMockRunnable()
+	started := make(chan struct{})
+	service.On("Run", mock.Anything).Run(func(args mock.Arguments) {
+		close(started)
+		<-args.Get(0).(context.Context).Done()
+	}).Return(nil).Once()
+	service.On("Stop").Once()
+	p := newTestPIDZero(t, WithRunnables(struct{ Runnable }{service}))
+	defer p.Shutdown()
+	done := startPIDZeroRun(t, p)
+	eventuallyClosed(t, started, "service did not start")
+	returned := make(chan struct{})
+	go func() {
+		for range 5 {
+			p.ReloadAll()
+		}
+		close(returned)
+	}()
+	eventuallyClosed(t, returned, "ReloadAll blocked without reloadable services")
+	require.NoError(t, p.ctx.Err())
+	p.Shutdown()
+	requirePIDZeroRunDone(t, done, time.Second)
+	service.AssertExpectations(t)
+}
+
+func TestClosedReloadTriggerRetiresOnlyItsSender(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, b := mocks.NewMockRunnableWithReloadSender(), mocks.NewMockRunnableWithReloadSender()
+		first, second := make(chan struct{}), make(chan struct{})
+		a.On("GetReloadTrigger").Return(first).Once()
+		b.On("GetReloadTrigger").Return(second).Once()
+		for _, sender := range []*mocks.MockRunnableWithReloadSender{a, b} {
+			sender.On("Reload", mock.Anything).Return(nil).Once()
+		}
+		p := newTestPIDZero(t, WithRunnables(a, b))
+		defer p.cancel()
+		p.wg.Go(p.startReloadManager)
+		synctest.Wait()
+		close(first)
+		synctest.Wait()
+		a.AssertNumberOfCalls(t, "Reload", 0)
+		b.AssertNumberOfCalls(t, "Reload", 0)
+		second <- struct{}{}
+		synctest.Wait()
+		p.cancel()
+		p.wg.Wait()
+		a.AssertExpectations(t)
+		b.AssertExpectations(t)
+	})
+}
+
 func TestPIDZero_ReloadManager(t *testing.T) {
 	t.Run("handles reload notifications", func(t *testing.T) {
 		// Setup mock

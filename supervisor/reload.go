@@ -22,13 +22,18 @@ import (
 	"sync"
 )
 
-// ReloadAll triggers a reload of all runnables that implement the Reloadable
-// interface. Blocks until the reload manager accepts the signal OR the
-// supervisor's context is done — once shutdown begins, startReloadManager
-// returns and stops draining reloadListener, so the send must abort instead
-// of wedging. Callers that need non-blocking behavior should invoke this in
-// a goroutine.
+type reloadableRunnable interface {
+	Runnable
+	Reloadable
+}
+
+// ReloadAll triggers a reload of all runnables that implement Reloadable.
+// With no targets it returns immediately. Otherwise it waits until the
+// manager accepts the request or the supervisor context is canceled.
 func (p *PIDZero) ReloadAll() {
+	if len(p.reloadables) == 0 {
+		return
+	}
 	select {
 	case p.reloadListener <- struct{}{}:
 	case <-p.ctx.Done():
@@ -46,17 +51,16 @@ func (p *PIDZero) startReloadManager() {
 	for _, run := range p.runnables {
 		if rldSender, ok := run.(ReloadSender); ok {
 			senderWg.Go(func() {
+				trigger := rldSender.GetReloadTrigger()
 				for {
 					select {
 					case <-p.ctx.Done():
 						return
-					case <-rldSender.GetReloadTrigger():
-						select {
-						case p.reloadListener <- struct{}{}:
-							p.logger.Debug("Reload notifier received from runnable", "runnable", run)
-						case <-p.ctx.Done():
+					case _, open := <-trigger:
+						if !open {
 							return
 						}
+						p.ReloadAll()
 					}
 				}
 			})
@@ -82,13 +86,8 @@ func (p *PIDZero) startReloadManager() {
 func (p *PIDZero) reloadAllRunnables() int {
 	p.logger.Info("Starting Reload...")
 	reloads := 0
-	for _, r := range p.runnables {
-		reloader, ok := r.(Reloadable)
-		if !ok {
-			p.logger.Debug("Skipping Reload, not supported", "runnable", r)
-			continue
-		}
-		if p.reloadOne(r, reloader) {
+	for _, r := range p.reloadables {
+		if p.reloadOne(r) {
 			reloads++
 		}
 	}
@@ -100,12 +99,12 @@ func (p *PIDZero) reloadAllRunnables() int {
 // succeeded. Failures are best-effort: logged unless the error is just a
 // context cancellation, never propagated. The runnable typically transitions
 // its own FSM to Error so state-channel observers see the failure too.
-func (p *PIDZero) reloadOne(r Runnable, reloader Reloadable) bool {
+func (p *PIDZero) reloadOne(r reloadableRunnable) bool {
 	p.logStateIfStateable(r, "Pre-reload state")
 	defer p.logStateIfStateable(r, "Post-reload state")
 
 	p.logger.Debug("Reloading", "runnable", r)
-	if err := reloader.Reload(p.ctx); err != nil {
+	if err := r.Reload(p.ctx); err != nil {
 		if !errors.Is(err, context.Canceled) {
 			p.logger.Error("Reload failed", "runnable", r, "error", err)
 		}
