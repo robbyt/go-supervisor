@@ -775,7 +775,8 @@ func TestCompositeRunner_StopDuringReload(t *testing.T) {
 
 	// Run should also return
 	select {
-	case <-errCh:
+	case err := <-errCh:
+		require.NoError(t, err)
 	case <-time.After(5 * time.Second):
 		t.Fatal("Run did not return after Stop during reload")
 	}

@@ -133,7 +133,7 @@ func TestServerErr(t *testing.T) {
 
 	// Clean up
 	server1.Stop()
-	<-done1
+	require.ErrorIs(t, <-done1, ErrGracefulShutdownTimeout)
 }
 
 // TestServerLifecycle tests the complete lifecycle of the server
@@ -244,7 +244,7 @@ func TestString(t *testing.T) {
 
 		// Clean up
 		server.Stop()
-		<-done
+		require.ErrorIs(t, <-done, ErrGracefulShutdownTimeout)
 	})
 
 	t.Run("with config and name", func(t *testing.T) {

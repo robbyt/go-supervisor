@@ -53,7 +53,7 @@ func TestWaitForEvent_IgnoresStaleInstanceError(t *testing.T) {
 	go func() { done <- server.Run(ctx) }()
 	t.Cleanup(func() {
 		server.Stop()
-		<-done
+		assert.NoError(t, <-done)
 	})
 
 	require.Eventually(t, func() bool {

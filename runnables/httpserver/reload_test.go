@@ -117,7 +117,7 @@ func TestRapidReload(t *testing.T) {
 	}()
 	t.Cleanup(func() {
 		server.Stop()
-		<-done
+		assert.NoError(t, <-done)
 	})
 
 	// Wait for server to start
@@ -712,7 +712,7 @@ func TestReload(t *testing.T) {
 
 		t.Cleanup(func() {
 			server.Stop()
-			<-done
+			assert.ErrorIs(t, <-done, ErrServerNotRunning)
 		})
 	})
 
@@ -988,7 +988,7 @@ func TestReload(t *testing.T) {
 		}()
 		t.Cleanup(func() {
 			server.Stop()
-			<-done
+			assert.NoError(t, <-done)
 		})
 
 		// Wait for the server to start
