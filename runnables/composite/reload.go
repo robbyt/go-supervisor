@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 
 	"github.com/robbyt/go-supervisor/supervisor"
 )
@@ -13,7 +14,7 @@ import (
 // abort the reload if the caller cancels — but may also use it for deadline
 // propagation if the reload itself is bounded. ctx must be non-nil; callers
 // without a meaningful ctx should pass context.Background() or context.TODO().
-// Like Reloadable.Reload, this returns no error: failures should surface via
+// This method returns no error. Failures should surface via
 // the runnable's own logging or via Stateable.GetStateChan (e.g. transitioning
 // to an Error state).
 type ReloadableWithConfig interface {
@@ -21,6 +22,9 @@ type ReloadableWithConfig interface {
 }
 
 // Reload loads the configuration and submits it to the running event loop.
+// Retained children reload in place. Removed children stop before additions
+// start. Use pointers for stable identity across callbacks. Values that do
+// not support equality are treated as replacements.
 // Concurrent calls and calls outside the Running state are ignored. The
 // caller can cancel before dispatch. After dispatch Reload waits for the
 // result, even if the caller's context expires.
@@ -59,68 +63,62 @@ func (r *Runner[T]) Reload(ctx context.Context) error {
 	}
 }
 
-// reloadWithRestart handles the case where the membership of runnables has changed.
-func (r *Runner[T]) reloadWithRestart(ctx context.Context, newConfig *Config[T]) error {
-	logger := r.logger.WithGroup("reloadWithRestart")
-	logger.Debug("Reloading runnables due to membership change")
-	defer logger.Debug("Completed.")
-
-	// Stop all existing runnables while we still have the old config
-	// This acquires the runnables mutex
-	if err := r.stopAllRunnables(); err != nil {
-		return fmt.Errorf("%w: failed to stop existing runnables during membership change", err)
+// matchChildren aligns the launched children with the new entries. Each
+// match consumes one occurrence. The display name can change or collide.
+// A nil slot in next represents a child that needs to start.
+func matchChildren[T runnable](current []*child[T], entries []RunnableEntry[T]) (next, removed []*child[T]) {
+	existing := make(map[supervisor.Runnable][]*child[T], len(current))
+	for _, c := range current {
+		if reflect.ValueOf(c.runnable).Comparable() {
+			existing[c.runnable] = append(existing[c.runnable], c)
+		} else {
+			removed = append(removed, c)
+		}
 	}
 
-	// stopAllRunnables waited for every old-generation child Run goroutine
-	// to exit, so any late forward into r.serverErrors has settled. Drain
-	// it so a stale forward does not leak into the new generation's
-	// waitForEvent loop and trigger a spurious shutdown of freshly booted
-	// runnables.
-	select {
-	case stale := <-r.serverErrors:
-		logger.Debug("Discarded old-generation error during reload", "error", stale)
-	default:
+	next = make([]*child[T], len(entries))
+	for i, entry := range entries {
+		if !reflect.ValueOf(entry.Runnable).Comparable() {
+			continue
+		}
+		if matches := existing[entry.Runnable]; len(matches) > 0 {
+			next[i] = matches[0]
+			existing[entry.Runnable] = matches[1:]
+		}
 	}
-
-	// Now update the stored config after stopping old runnables
-	// Lock the config mutex for writing
-	logger.Debug("Updating config after stopping existing runnables")
-	r.configMu.Lock()
-	r.setConfig(newConfig)
-	r.configMu.Unlock()
-
-	// Start all runnables from the new config
-	// This acquires the runnables mutex
-	if err := r.boot(ctx); err != nil {
-		return fmt.Errorf("%w: failed to start new runnables during membership change", err)
+	for _, unmatched := range existing {
+		removed = append(removed, unmatched...)
 	}
-	return nil
+	return next, removed
 }
 
-// reloadSkipRestart handles the case where the membership of runnables has not
-// changed. Called from Run's event loop (handleReload) so the inline child
-// reloads execute on Run's goroutine, single-threaded with Run's lifecycle
-// transitions. Returns nil today — the signature returns error so it can be
-// dispatched alongside reloadWithRestart through the same handleReload path.
-func (r *Runner[T]) reloadSkipRestart(ctx context.Context, newConfig *Config[T]) error {
-	logger := r.logger.WithGroup("reloadSkipRestart")
-	logger.Debug("Reloading runnables without membership change")
-	defer logger.Debug("Completed.")
+func (r *Runner[T]) applyConfig(ctx context.Context, cfg *Config[T]) error {
+	next, removed := matchChildren(r.children, cfg.Entries)
+	stopChildren(removed)
 
-	logger.Debug("Updating config")
+	retained := make([]RunnableEntry[T], 0, len(next))
+	for i, c := range next {
+		if c != nil {
+			retained = append(retained, RunnableEntry[T]{Runnable: c.runnable, Config: cfg.Entries[i].Config})
+		}
+	}
+
+	r.children = next
+	r.startChildren(ctx, cfg.Entries)
 	r.configMu.Lock()
-	r.setConfig(newConfig)
+	r.setConfig(cfg)
 	r.configMu.Unlock()
 
-	logger.Debug("Reloading configs of existing runnables")
-	// Reload configs of existing runnables. composite is "fail-fast group of
-	// tightly-coupled dependents" — aggregate per-child Reload errors via
-	// errors.Join so the caller (and the FSM via handleReload) sees a single
-	// composite error rather than only the first failure.
-	// Runnables mutex not locked as membership is not changing
+	return r.reloadChildren(ctx, retained)
+}
+
+// reloadChildren applies each retained child's configuration in the new
+// order, reporting all reload failures together.
+func (r *Runner[T]) reloadChildren(ctx context.Context, entries []RunnableEntry[T]) error {
+	var canceled error
 	var errs []error
-	for _, entry := range newConfig.Entries {
-		logger := logger.With("runnable", entry.Runnable.String())
+	for _, entry := range entries {
+		logger := r.logger.With("runnable", entry.Runnable.String())
 
 		if reloadableWithConfig, ok := any(entry.Runnable).(ReloadableWithConfig); ok {
 			// If the runnable implements our ReloadableWithConfig interface, use that to pass the new config.
@@ -133,6 +131,10 @@ func (r *Runner[T]) reloadSkipRestart(ctx context.Context, newConfig *Config[T])
 			// has somehow updated the runnable's internal state.
 			logger.Debug("Reloading child runnable")
 			if err := reloadable.Reload(ctx); err != nil {
+				if isCancellation(err) {
+					canceled = err
+					continue
+				}
 				logger.Error("Child runnable reload failed", "error", err)
 				errs = append(errs, fmt.Errorf("%s: %w", entry.Runnable.String(), err))
 			}
@@ -140,28 +142,8 @@ func (r *Runner[T]) reloadSkipRestart(ctx context.Context, newConfig *Config[T])
 			logger.Warn("Child runnable does not implement Reloadable or ReloadableWithConfig")
 		}
 	}
-	return errors.Join(errs...)
-}
-
-// hasMembershipChanged checks if the set of runnables has changed between configurations
-func hasMembershipChanged[T runnable](oldConfig, newConfig *Config[T]) bool {
-	if len(oldConfig.Entries) != len(newConfig.Entries) {
-		// Different number of entries means membership changed
-		return true
+	if len(errs) == 0 {
+		return canceled
 	}
-
-	// Create a map of old runnables by their string representation
-	oldMap := make(map[string]bool)
-	for _, entry := range oldConfig.Entries {
-		oldMap[entry.Runnable.String()] = true
-	}
-
-	// Check if any new runnable is not in the old set
-	for _, entry := range newConfig.Entries {
-		if !oldMap[entry.Runnable.String()] {
-			return true
-		}
-	}
-
-	return false
+	return errors.Join(append(errs, canceled)...)
 }

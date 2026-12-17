@@ -13,6 +13,7 @@ import (
 
 	"github.com/robbyt/go-supervisor/internal/finitestate"
 	"github.com/robbyt/go-supervisor/internal/mocks"
+	"github.com/robbyt/go-supervisor/runnables/httpcluster"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -146,7 +147,8 @@ func TestCompositeRunner_Reload(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			mockRunnable1 := mocks.NewMockRunnable()
 			mockRunnable1.On("String").Return("runnable1").Maybe()
-			mockRunnable1.On("Stop").Maybe()
+			mockRunnable1.On("Stop").Once()
+			mockRunnable1.On("Reload", mock.Anything).Return(nil).Once()
 			mockRunnable1.On("Run", mock.Anything).Run(func(args mock.Arguments) {
 				<-args.Get(0).(context.Context).Done()
 			}).Return(context.Canceled).Maybe()
@@ -720,18 +722,10 @@ func TestCompositeRunner_ReloadCancelledDuringCallback(t *testing.T) {
 	})
 }
 
-// TestHandleReload_Branches covers the defensive branches in handleReload:
-// the oldConfig==nil treat-as-empty fallback, the reload-failed setStateError
-// path, and the Transition(Running)-fails escalation.
 func TestHandleReload_Branches(t *testing.T) {
 	t.Parallel()
 
-	t.Run("nil oldConfig treated as empty", func(t *testing.T) {
-		// A fresh runner has no currentConfig. With an empty new config,
-		// hasMembershipChanged(empty, empty) is false → reloadSkipRestart
-		// runs (no-op for empty entries) and FSM transitions back to
-		// Running. This exercises the `oldConfig == nil` fallback at the
-		// top of handleReload.
+	t.Run("empty configuration", func(t *testing.T) {
 		configCallback := func() (*Config[*mocks.Runnable], error) {
 			return NewConfig("test", []RunnableEntry[*mocks.Runnable]{})
 		}
@@ -749,33 +743,31 @@ func TestHandleReload_Branches(t *testing.T) {
 	})
 
 	t.Run("reload error sets Error state", func(t *testing.T) {
-		// Force reloadWithRestart to fail without spawning child Run
-		// goroutines: the configCallback returns nil, so getConfig stays
-		// nil and stopAllRunnables returns ErrConfigMissing before boot
-		// is reached.
-		configCallback := func() (*Config[*mocks.Runnable], error) {
-			return nil, nil
-		}
-		runner, err := NewRunner(configCallback)
-		require.NoError(t, err)
-
-		require.NoError(t, runner.fsm.Transition(finitestate.StatusBooting))
-		require.NoError(t, runner.fsm.Transition(finitestate.StatusRunning))
-
-		mockRunnable := mocks.NewMockRunnable()
-		mockRunnable.On("String").Return("forces-membership-change").Maybe()
-		newConfig, err := NewConfig("new", []RunnableEntry[*mocks.Runnable]{
-			{Runnable: mockRunnable, Config: nil},
+		child := mocks.NewMockRunnable()
+		child.On("String").Return("worker").Maybe()
+		child.On("Run", mock.Anything).Run(func(args mock.Arguments) {
+			<-args.Get(0).(context.Context).Done()
+		}).Return(nil).Once()
+		child.On("Stop").Once()
+		childErr := errors.New("child reload failed")
+		child.On("Reload", mock.Anything).Return(childErr).Once()
+		runner, err := NewRunner(func() (*Config[*mocks.Runnable], error) {
+			return NewConfigFromRunnables("test", []*mocks.Runnable{child}, nil)
 		})
 		require.NoError(t, err)
-
-		require.Error(t, runner.handleReload(t.Context(), &reloadReq[*mocks.Runnable]{cfg: newConfig}))
-		assert.Equal(t, finitestate.StatusError, runner.fsm.GetState())
+		done := make(chan error, 1)
+		go func() { done <- runner.Run(t.Context()) }()
+		require.Eventually(t, runner.IsReady, time.Second, time.Millisecond)
+		require.ErrorIs(t, runner.Reload(t.Context()), childErr)
+		require.Equal(t, finitestate.StatusError, runner.GetState())
+		runner.Stop()
+		require.NoError(t, <-done)
+		child.AssertExpectations(t)
 	})
 
 	t.Run("Transition failure escalates to Error", func(t *testing.T) {
 		// Mock the FSM so the success-path Transition(Running) returns an
-		// error after reloadSkipRestart succeeds.
+		// error after reloadChildren succeeds.
 		mockFSM := new(MockStateMachine)
 		mockFSM.On("Transition", finitestate.StatusReloading).Return(nil).Once()
 		mockFSM.On("Transition", finitestate.StatusRunning).
@@ -852,7 +844,7 @@ func TestReloadConfig(t *testing.T) {
 		require.NoError(t, err)
 
 		// Call reloadConfig directly
-		require.NoError(t, runner.reloadSkipRestart(t.Context(), config))
+		require.NoError(t, runner.reloadChildren(t.Context(), config.Entries))
 
 		// Verify reloadable interface methods were called
 		mockRunnable1.AssertExpectations(t)
@@ -890,7 +882,7 @@ func TestReloadConfig(t *testing.T) {
 		runner, err := NewRunner(configCallback)
 		require.NoError(t, err)
 
-		require.NoError(t, runner.reloadSkipRestart(t.Context(), config))
+		require.NoError(t, runner.reloadChildren(t.Context(), config.Entries))
 
 		// Verify ReloadWithConfig was called with correct configs
 		mockReloadable1.AssertExpectations(t)
@@ -938,15 +930,15 @@ func TestReloadConfig(t *testing.T) {
 		)
 		require.NoError(t, err)
 
-		require.NoError(t, runner1.reloadSkipRestart(t.Context(), config1))
-		require.NoError(t, runner2.reloadSkipRestart(t.Context(), config2))
+		require.NoError(t, runner1.reloadChildren(t.Context(), config1.Entries))
+		require.NoError(t, runner2.reloadChildren(t.Context(), config2.Entries))
 
 		// Verify expectations
 		mockRunnable.AssertExpectations(t)
 		mockReloadable.AssertExpectations(t)
 	})
 
-	// Covers the T3.4 contract: reloadSkipRestart threads its ctx into the
+	// Covers the T3.4 contract: reloadChildren threads its ctx into the
 	// ReloadableWithConfig branch (not just into the Reloadable fallback).
 	// Without this, a child reload couldn't observe caller cancellation.
 	t.Run("threads ctx into ReloadWithConfig", func(t *testing.T) {
@@ -972,118 +964,17 @@ func TestReloadConfig(t *testing.T) {
 		require.NoError(t, err)
 
 		callerCtx := t.Context()
-		require.NoError(t, runner.reloadSkipRestart(callerCtx, config))
+		require.NoError(t, runner.reloadChildren(callerCtx, config.Entries))
 
 		mockReloadable.AssertExpectations(t)
 		require.NotNil(t, receivedCtx, "ReloadWithConfig must receive a non-nil ctx")
 		require.Same(t, callerCtx, receivedCtx,
-			"ReloadWithConfig must receive the same ctx the caller passed to reloadSkipRestart")
+			"ReloadWithConfig must receive the same ctx the caller passed to reloadChildren")
 	})
 }
 
-// TestReloadMembershipChanged tests the reloadMembershipChanged method
 func TestReloadMembershipChanged(t *testing.T) {
 	t.Parallel()
-
-	t.Run("successfully stops and starts runnables", func(t *testing.T) {
-		// Setup mock runnables for old config
-		mockRunnable1 := mocks.NewMockRunnable()
-		mockRunnable1.On("String").Return("runnable1").Maybe()
-		mockRunnable1.On("Stop").Maybe() // Use Maybe() instead of Once() for more resilience
-
-		mockRunnable2 := mocks.NewMockRunnable()
-		mockRunnable2.On("String").Return("runnable2").Maybe()
-		mockRunnable2.On("Stop").Maybe() // Use Maybe() instead of Once() for more resilience
-
-		// Create initial entries
-		oldEntries := []RunnableEntry[*mocks.Runnable]{
-			{Runnable: mockRunnable1, Config: nil},
-			{Runnable: mockRunnable2, Config: nil},
-		}
-
-		// Setup mock runnables for new config
-		mockRunnable3 := mocks.NewMockRunnable()
-		mockRunnable3.On("String").Return("runnable3").Maybe()
-		// Allow any number of Run calls for resilience
-		mockRunnable3.On("Run", mock.Anything).Return(nil).Maybe()
-
-		mockRunnable4 := mocks.NewMockRunnable()
-		mockRunnable4.On("String").Return("runnable4").Maybe()
-		// Allow any number of Run calls for resilience
-		mockRunnable4.On("Run", mock.Anything).Return(nil).Maybe()
-
-		// Create updated entries for reload
-		newEntries := []RunnableEntry[*mocks.Runnable]{
-			{Runnable: mockRunnable3, Config: nil},
-			{Runnable: mockRunnable4, Config: nil},
-		}
-
-		initialConfig, err := NewConfig("test", oldEntries)
-		require.NoError(t, err)
-
-		newConfig, err := NewConfig("test", newEntries)
-		require.NoError(t, err)
-
-		// Create callback that initially returns oldEntries
-		configCallback := func() (*Config[*mocks.Runnable], error) {
-			return initialConfig, nil
-		}
-
-		// Create runner
-		runner, err := NewRunner(configCallback)
-		require.NoError(t, err)
-
-		// Make sure initial config is loaded
-		initialConfigLoaded, err := runner.getConfig()
-		require.NoError(t, err)
-		assert.NotNil(t, initialConfigLoaded)
-		assert.Len(t, initialConfigLoaded.Entries, 2)
-
-		err = runner.reloadWithRestart(t.Context(), newConfig)
-		require.NoError(t, err)
-
-		// Verify config was updated
-		updatedConfig, err := runner.getConfig()
-		require.NoError(t, err)
-		require.NotNil(t, updatedConfig)
-		assert.Len(t, updatedConfig.Entries, 2)
-		assert.Equal(t, mockRunnable3, updatedConfig.Entries[0].Runnable)
-		assert.Equal(t, mockRunnable4, updatedConfig.Entries[1].Runnable)
-
-		// Instead of sleeping, use require.Eventually to verify expectations
-		require.Eventually(t, func() bool {
-			// Return true if the mock expectations are met
-			return mockRunnable1.AssertExpectations(t) &&
-				mockRunnable2.AssertExpectations(t) &&
-				mockRunnable3.AssertExpectations(t) &&
-				mockRunnable4.AssertExpectations(t)
-		}, 100*time.Millisecond, 10*time.Millisecond, "Mock expectations should be met")
-
-		mockRunnable2.AssertExpectations(t)
-		mockRunnable3.AssertExpectations(t)
-		mockRunnable4.AssertExpectations(t)
-	})
-
-	t.Run("handles stopRunnables error", func(t *testing.T) {
-		// Setup a runner with no initial config
-		runner, err := NewRunner(
-			func() (*Config[*mocks.Runnable], error) {
-				return nil, nil
-			},
-		)
-		require.NoError(t, err)
-
-		// Create a new config
-		newEntries := []RunnableEntry[*mocks.Runnable]{}
-		newConfig, err := NewConfig("test", newEntries)
-		require.NoError(t, err)
-
-		err = runner.reloadWithRestart(t.Context(), newConfig)
-
-		// Verify error
-		require.Error(t, err)
-		assert.ErrorIs(t, err, ErrConfigMissing)
-	})
 
 	t.Run("handles empty entries", func(t *testing.T) {
 		t.Parallel()
@@ -1187,7 +1078,7 @@ func TestReloadMembershipChanged(t *testing.T) {
 		// Make sure initial config is loaded
 		runner.currentConfig.Store(initialConfig)
 
-		err = runner.reloadWithRestart(t.Context(), newConfig)
+		err = runner.applyConfig(t.Context(), newConfig)
 		require.NoError(t, err)
 
 		// Verify config was updated
@@ -1198,90 +1089,119 @@ func TestReloadMembershipChanged(t *testing.T) {
 	})
 }
 
-// TestHasMembershipChanged tests the hasMembershipChanged function
-func TestHasMembershipChanged(t *testing.T) {
+func TestReloadReplacesSameNameAndRetainsSibling(t *testing.T) {
 	t.Parallel()
-
-	t.Run("different number of entries", func(t *testing.T) {
-		// Create configs with different numbers of entries
-		mockRunnable1 := mocks.NewMockRunnable()
-		mockRunnable1.On("String").Return("runnable1").Maybe()
-
-		mockRunnable2 := mocks.NewMockRunnable()
-		mockRunnable2.On("String").Return("runnable2").Maybe()
-
-		oldEntries := []RunnableEntry[*mocks.Runnable]{
-			{Runnable: mockRunnable1, Config: nil},
+	synctest.Test(t, func(t *testing.T) {
+		newWorker := func() *MockReloadableWithConfig {
+			worker := NewMockReloadableWithConfig()
+			worker.On("String").Return("worker").Maybe()
+			worker.On("Run", mock.Anything).Run(func(args mock.Arguments) {
+				<-args.Get(0).(context.Context).Done()
+			}).Return(nil).Once()
+			worker.On("Stop").Once()
+			return worker
 		}
-		oldConfig, err := NewConfig("test", oldEntries)
-		require.NoError(t, err)
-
-		newEntries := []RunnableEntry[*mocks.Runnable]{
-			{Runnable: mockRunnable1, Config: nil},
-			{Runnable: mockRunnable2, Config: nil},
+		old, kept, replacement := newWorker(), newWorker(), newWorker()
+		kept.On("ReloadWithConfig", mock.Anything, "new").Once()
+		entries := []RunnableEntry[*MockReloadableWithConfig]{
+			{Runnable: old},
+			{Runnable: kept, Config: "old"},
 		}
-		newConfig, err := NewConfig("test", newEntries)
+		runner, err := NewRunner(func() (*Config[*MockReloadableWithConfig], error) {
+			return NewConfig("workers", entries)
+		})
 		require.NoError(t, err)
+		done := make(chan error, 1)
+		go func() { done <- runner.Run(t.Context()) }()
+		synctest.Wait()
+		require.True(t, runner.IsReady())
 
-		// Membership should have changed
-		assert.True(t, hasMembershipChanged(oldConfig, newConfig))
+		// The callback reuses its slice and reorders workers with the same
+		// display name. Only the retained pointer should get the new config.
+		entries[0] = RunnableEntry[*MockReloadableWithConfig]{Runnable: kept, Config: "new"}
+		entries[1] = RunnableEntry[*MockReloadableWithConfig]{Runnable: replacement}
+		require.Same(t, old, runner.currentConfig.Load().Entries[0].Runnable)
+		require.NoError(t, runner.Reload(t.Context()))
+		synctest.Wait()
+		old.AssertExpectations(t)
+		kept.AssertNotCalled(t, "Stop")
+		replacement.AssertCalled(t, "Run", mock.Anything)
+		replacement.AssertNotCalled(t, "Stop")
+		require.True(t, runner.IsReady())
+
+		runner.Stop()
+		require.NoError(t, <-done)
+		kept.AssertExpectations(t)
+		replacement.AssertExpectations(t)
 	})
+}
 
-	t.Run("different runnables", func(t *testing.T) {
-		// Create configs with the same number of entries but different runnables
-		mockRunnable1 := mocks.NewMockRunnable()
-		mockRunnable1.On("String").Return("runnable1").Maybe()
-
-		mockRunnable2 := mocks.NewMockRunnable()
-		mockRunnable2.On("String").Return("runnable2").Maybe()
-
-		mockRunnable3 := mocks.NewMockRunnable()
-		mockRunnable3.On("String").Return("runnable3").Maybe()
-
-		oldEntries := []RunnableEntry[*mocks.Runnable]{
-			{Runnable: mockRunnable1, Config: nil},
-			{Runnable: mockRunnable2, Config: nil},
-		}
-		oldConfig, err := NewConfig("test", oldEntries)
+func TestReloadKeepsRunningCluster(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		a, err := httpcluster.NewRunner()
+		require.NoError(t, err)
+		b, err := httpcluster.NewRunner()
 		require.NoError(t, err)
 
-		newEntries := []RunnableEntry[*mocks.Runnable]{
-			{Runnable: mockRunnable1, Config: nil},
-			{Runnable: mockRunnable3, Config: nil}, // Different runnable
-		}
-		newConfig, err := NewConfig("test", newEntries)
+		clusters := []*httpcluster.Runner{a}
+		runner, err := NewRunner(func() (*Config[*httpcluster.Runner], error) {
+			return NewConfigFromRunnables("clusters", clusters, nil)
+		})
 		require.NoError(t, err)
+		done := make(chan error, 1)
+		go func() { done <- runner.Run(t.Context()) }()
+		synctest.Wait()
+		require.True(t, runner.IsReady())
+		require.True(t, a.IsReady())
 
-		// Membership should have changed
-		assert.True(t, hasMembershipChanged(oldConfig, newConfig))
+		clusters = []*httpcluster.Runner{a, b}
+		require.NoError(t, runner.Reload(t.Context()))
+		synctest.Wait()
+		require.True(t, runner.IsReady())
+		require.True(t, a.IsReady())
+		require.True(t, b.IsReady())
+
+		clusters = []*httpcluster.Runner{a}
+		require.NoError(t, runner.Reload(t.Context()))
+		synctest.Wait()
+		require.True(t, runner.IsReady())
+		require.True(t, a.IsReady())
+		require.Equal(t, finitestate.StatusStopped, b.GetState())
+
+		runner.Stop()
+		require.NoError(t, <-done)
+		require.Equal(t, finitestate.StatusStopped, a.GetState())
 	})
+}
 
-	t.Run("same runnables", func(t *testing.T) {
-		// Create configs with the same runnables
-		mockRunnable1 := mocks.NewMockRunnable()
-		mockRunnable1.On("String").Return("runnable1").Maybe()
-
-		mockRunnable2 := mocks.NewMockRunnable()
-		mockRunnable2.On("String").Return("runnable2").Maybe()
-
-		oldEntries := []RunnableEntry[*mocks.Runnable]{
-			{Runnable: mockRunnable1, Config: nil},
-			{Runnable: mockRunnable2, Config: nil},
-		}
-		oldConfig, err := NewConfig("test", oldEntries)
-		require.NoError(t, err)
-
-		newEntries := []RunnableEntry[*mocks.Runnable]{
-			{Runnable: mockRunnable1, Config: nil},
-			{Runnable: mockRunnable2, Config: nil},
-		}
-		newConfig, err := NewConfig("test", newEntries)
-		require.NoError(t, err)
-
-		// Membership should not have changed
-		assert.False(t, hasMembershipChanged(oldConfig, newConfig))
+func TestMatchChildren(t *testing.T) {
+	t.Parallel()
+	type valueWorker struct {
+		*mocks.Runnable
+		data any
+	}
+	a, b := mocks.NewMockRunnable(), mocks.NewMockRunnable()
+	old := []*child[runnable]{
+		{runnable: a},
+		{runnable: b},
+		{runnable: a},
+		{runnable: valueWorker{a, []int{1}}},
+	}
+	next, removed := matchChildren(old, []RunnableEntry[runnable]{
+		{Runnable: b},
+		{Runnable: a},
+		{Runnable: valueWorker{a, []int{1}}},
 	})
+	require.Len(t, next, 3)
+	require.Same(t, old[1], next[0])
+	require.Same(t, old[0], next[1])
+	require.Nil(t, next[2], "noncomparable values are replacements")
+	require.ElementsMatch(t, []*child[runnable]{old[2], old[3]}, removed)
+}
 
+func TestReloadCompleteReplacement(t *testing.T) {
+	t.Parallel()
 	t.Run("reload with complete membership changes", func(t *testing.T) {
 		mockRunnable1 := mocks.NewMockRunnable()
 		mockRunnable1.On("String").Return("runnable1").Maybe()
@@ -1483,7 +1403,7 @@ func TestCompositeRunner_ReloadAfterStop(t *testing.T) {
 func TestCompositeRunner_ReloadWaitsThroughCallerCtxCancel(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		// Slow-stop child blocks Run inside reloadWithRestart, parking the
+		// Slow-stop child blocks Run inside applyConfig, parking the
 		// Reload caller on req.result. The caller's ctx is cancelled while
 		// parked — Reload MUST keep waiting until close(slowStop).
 		slowStop := make(chan struct{})
@@ -1972,9 +1892,9 @@ func TestComposite_Reload_ChildError_AggregatesAndTransitionsError(t *testing.T)
 	runner, err := NewRunner(func() (*Config[*mocks.Runnable], error) { return cfg, nil })
 	require.NoError(t, err)
 
-	// Drive reloadSkipRestart directly — no Run loop needed; we want to
+	// Drive reloadChildren directly — no Run loop needed; we want to
 	// observe the aggregated return value.
-	joinedErr := runner.reloadSkipRestart(t.Context(), cfg)
+	joinedErr := runner.reloadChildren(t.Context(), cfg.Entries)
 	require.Error(t, joinedErr, "aggregated error must surface")
 	require.ErrorIs(t, joinedErr, childErr,
 		"errors.Join must include the child's wrapped error")
@@ -1992,23 +1912,19 @@ func TestComposite_Reload_ChildError_AggregatesAndTransitionsError(t *testing.T)
 func TestComposite_Reload_CtxCancelDoesNotForceError(t *testing.T) {
 	t.Parallel()
 
-	child := mocks.NewMockRunnable()
-	child.On("String").Return("child").Maybe()
-	child.On("Run", mock.Anything).Return(nil).Maybe()
-	child.On("Stop").Return().Maybe()
-	child.On("Reload", mock.Anything).Return(context.Canceled).Once()
+	worker := mocks.NewMockRunnable()
+	worker.On("String").Return("child").Maybe()
+	worker.On("Run", mock.Anything).Return(nil).Maybe()
+	worker.On("Stop").Return().Maybe()
+	worker.On("Reload", mock.Anything).Return(context.Canceled).Once()
 
-	entries := []RunnableEntry[*mocks.Runnable]{{Runnable: child, Config: nil}}
+	entries := []RunnableEntry[*mocks.Runnable]{{Runnable: worker, Config: nil}}
 	cfg, err := NewConfig("ctx-cancel", entries)
 	require.NoError(t, err)
 
 	runner, err := NewRunner(func() (*Config[*mocks.Runnable], error) { return cfg, nil })
 	require.NoError(t, err)
-	// Populate currentConfig directly so handleReload's membership check
-	// sees a non-empty old config and chooses reloadSkipRestart.
-	// Production callers reach this state via boot(); the test skips
-	// boot to exercise handleReload in isolation.
-	runner.setConfig(cfg)
+	runner.children = []*child[*mocks.Runnable]{{runnable: worker}}
 	// Force FSM into Running directly so handleReload can run without
 	// going through dispatch.
 	require.NoError(t, runner.fsm.SetState(finitestate.StatusRunning))
@@ -2023,15 +1939,9 @@ func TestComposite_Reload_CtxCancelDoesNotForceError(t *testing.T) {
 	require.Equal(t, finitestate.StatusRunning, runner.fsm.GetState(),
 		"FSM should be back in Running so subsequent shutdown transitions stay valid")
 
-	child.AssertExpectations(t)
+	worker.AssertExpectations(t)
 }
 
-// TestReload_AddEntry_NewChildErrorPropagates verifies that an error from a
-// runnable added via Reload propagates through Run's return value. Audit
-// item #8: pre-fix, the still-undersized serverErrors channel could drop
-// errors from post-reload entries; the per-generation lifecycle ensures the
-// new child's non-blocking forward into the stable cap=1 r.serverErrors
-// reaches Run's waitForEvent.
 func TestReload_AddEntry_NewChildErrorPropagates(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
@@ -2042,7 +1952,8 @@ func TestReload_AddEntry_NewChildErrorPropagates(t *testing.T) {
 		healthy.On("Run", mock.Anything).Run(func(args mock.Arguments) {
 			<-args.Get(0).(context.Context).Done()
 		}).Return(context.Canceled).Maybe()
-		healthy.On("Stop").Return().Maybe()
+		healthy.On("Stop").Return().Once()
+		healthy.On("Reload", mock.Anything).Return(nil).Once()
 
 		failer := mocks.NewMockRunnable()
 		failer.On("String").Return("failer").Maybe()
@@ -2096,20 +2007,12 @@ func TestReload_AddEntry_NewChildErrorPropagates(t *testing.T) {
 	})
 }
 
-// TestReload_OldGenErrorDoesNotKillNewGen verifies that an old-generation
-// child returning a non-cancel error during reload-shutdown does not leak
-// into the new generation's waitForEvent loop. The drain in
-// reloadWithRestart discards the stale forward and the new gen runs cleanly.
+// Removed children cannot forward failures to the event loop after reload.
 func TestReload_OldGenErrorDoesNotKillNewGen(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		oldErr := errors.New("old gen boom on shutdown")
 
-		// oldChild blocks until its context is canceled, then returns a
-		// non-cancel error — simulating a runnable that reports a real
-		// failure as part of its shutdown path. startRunnable will not
-		// filter this; the non-blocking send in startRunnable forwards it
-		// into r.serverErrors, where reloadWithRestart's drain discards it.
 		oldChild := mocks.NewMockRunnable()
 		oldChild.On("String").Return("old").Maybe()
 		oldChild.On("Run", mock.Anything).Run(func(args mock.Arguments) {
@@ -2167,12 +2070,7 @@ func TestReload_OldGenErrorDoesNotKillNewGen(t *testing.T) {
 	})
 }
 
-// TestSingleGen_ConcurrentFailures_OnlyFirstCaptured verifies that when
-// multiple children fail simultaneously within a generation, exactly one
-// error reaches Run's return value: the cap=1 r.serverErrors coalesces the
-// race so only one non-blocking send succeeds. Sibling errors log at Error
-// (and Warn on send-fail) but are not propagated — the consumer reads at
-// most one error per Run.
+// The first failure stops the group and releases all other senders.
 func TestSingleGen_ConcurrentFailures_OnlyFirstCaptured(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
