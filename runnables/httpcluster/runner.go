@@ -376,7 +376,15 @@ func (r *Runner) shutdown(ctx context.Context) error {
 	// Detach the current snapshot before waiting. Readers stay responsive
 	// and a delayed crash supervisor cannot resurrect a removed runner.
 	r.mu.Lock()
-	if err := r.fsm.Transition(finitestate.StatusStopping); err != nil {
+	// The typical FSM has no Reloading -> Stopping edge. An interrupted
+	// update must never publish a spurious Running state on the way out.
+	var err error
+	if r.GetState() == finitestate.StatusReloading {
+		err = r.fsm.SetState(finitestate.StatusStopping)
+	} else {
+		err = r.fsm.Transition(finitestate.StatusStopping)
+	}
+	if err != nil {
 		logger.Error("Failed to transition to stopping state", "error", err)
 	}
 	current, pending := r.currentEntries, r.pendingStops
@@ -460,6 +468,11 @@ func (r *Runner) processConfigUpdate(
 
 	// Commit: Finalize the entries state
 	r.currentEntries = updatedEntries.commit()
+	if r.stopping(ctx) {
+		// Keep the handles for teardown, but skip readiness when shutdown
+		// interrupted a stop, a restart delay, or a readiness check.
+		return nil
+	}
 
 	// If any server failed to start, mark the cluster degraded so consumers
 	// watching GetStateChan see the failure. Don't fall through to a back-to-

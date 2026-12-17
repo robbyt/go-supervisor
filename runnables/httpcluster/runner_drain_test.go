@@ -62,10 +62,13 @@ func TestShutdownWaitsForChildStops(t *testing.T) {
 					time.Sleep(time.Second)
 				}
 
+				states := r.GetStateChan(t.Context())
+				require.Equal(t, r.GetState(), <-states)
 				go r.Stop()
 				<-started
 				synctest.Wait()
 				require.Equal(t, finitestate.StatusStopping, r.GetState())
+				require.Equal(t, finitestate.StatusStopping, <-states)
 				require.Zero(t, r.GetServerCount())
 				require.Contains(t, r.String(), "Stopping")
 				select {
