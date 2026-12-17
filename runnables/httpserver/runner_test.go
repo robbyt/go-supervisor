@@ -383,6 +383,17 @@ func TestRunReturnsInitialTransitionError(t *testing.T) {
 	stateMachine.AssertExpectations(t)
 }
 
+func TestRunCanceledDuringBoot(t *testing.T) {
+	cfg := createReloadTestConfig(t, "127.0.0.1:0", "/", time.Second)
+	server, err := NewRunner(WithConfig(cfg))
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.NoError(t, server.Run(ctx))
+	require.Equal(t, finitestate.StatusStopped, server.GetState())
+	require.Nil(t, server.instance.Load())
+}
+
 func TestWaitForEventReturnsOnContextCancel(t *testing.T) {
 	t.Parallel()
 
@@ -439,10 +450,6 @@ func TestReloadSkipsWhenAdmissionFails(t *testing.T) {
 	require.NoError(t, err)
 
 	stateMachine := NewMockStateMachine()
-	stateMachine.On("TransitionIfCurrentState",
-		finitestate.StatusRunning,
-		finitestate.StatusReloading,
-	).Return(assert.AnError).Once()
 	stateMachine.On("GetState").Return(finitestate.StatusStopped).Once()
 	server.fsm = stateMachine
 
@@ -459,11 +466,12 @@ func TestHandleReloadSetsErrorWhenExecuteReloadFails(t *testing.T) {
 	require.NoError(t, err)
 
 	stateMachine := NewMockStateMachine()
+	stateMachine.On("Transition", finitestate.StatusReloading).Return(nil).Once()
 	stateMachine.On("TransitionBool", finitestate.StatusError).Return(true).Once()
 	server.fsm = stateMachine
 
 	updatedCfg := createReloadTestConfig(t, "invalid-port", "/", 2*time.Second)
-	require.Error(t, server.handleReload(t.Context(), updatedCfg))
+	require.Error(t, server.handleReload(t.Context(), &reloadReq{cfg: updatedCfg}))
 	stateMachine.AssertExpectations(t)
 	got, err := server.getConfig()
 	require.NoError(t, err)
@@ -486,6 +494,7 @@ func TestHandleReloadSetsErrorWhenRunningTransitionFails(t *testing.T) {
 
 	stateMachine := NewMockStateMachine()
 	stateMachine.On("Transition", finitestate.StatusRunning).Return(assert.AnError).Once()
+	stateMachine.On("Transition", finitestate.StatusReloading).Return(nil).Once()
 	stateMachine.On("TransitionBool", finitestate.StatusError).Return(true).Once()
 	server.fsm = stateMachine
 
@@ -495,7 +504,7 @@ func TestHandleReloadSetsErrorWhenRunningTransitionFails(t *testing.T) {
 		"/",
 		2*time.Second,
 	)
-	require.Error(t, server.handleReload(t.Context(), updatedCfg))
+	require.Error(t, server.handleReload(t.Context(), &reloadReq{cfg: updatedCfg}))
 
 	oldServer.AssertExpectations(t)
 	stateMachine.AssertExpectations(t)
@@ -504,12 +513,8 @@ func TestHandleReloadSetsErrorWhenRunningTransitionFails(t *testing.T) {
 	assert.Same(t, updatedCfg, got)
 }
 
-// TestHandleReload_CtxCancelDoesNotForceError covers the Copilot review catch
-// on PR #111: if executeReload returns context.Canceled (because runCtx fired
-// during shutdown), handleReload must NOT push the FSM to Error. The
-// cancellation error still propagates via the return — that's control flow
-// — but the FSM should be Running so subsequent shutdown transitions stay
-// valid.
+// Cancellation of Run during replacement boot must finish shutdown
+// without advertising readiness or reporting a server failure.
 func TestHandleReload_CtxCancelDoesNotForceError(t *testing.T) {
 	t.Parallel()
 
@@ -526,22 +531,20 @@ func TestHandleReload_CtxCancelDoesNotForceError(t *testing.T) {
 		}
 	})
 
-	// Force FSM into Reloading directly so handleReload's contract
-	// matches the Reload admission gate's normal flow.
 	require.NoError(t, server.fsm.SetState(finitestate.StatusRunning))
-	require.NoError(t, server.fsm.Transition(finitestate.StatusReloading))
 
 	cancelledCtx, cancel := context.WithCancel(t.Context())
 	cancel()
 
 	updatedCfg := createReloadTestConfig(t, ":0", "/", 2*time.Second)
-	err = server.handleReload(cancelledCtx, updatedCfg)
+	err = server.handleReload(cancelledCtx, &reloadReq{cfg: updatedCfg})
 	require.Error(t, err)
 	require.ErrorIs(t, err, context.Canceled,
 		"ctx.Canceled must propagate to the caller")
 
 	require.NotEqual(t, finitestate.StatusError, server.GetState(),
 		"ctx-cancellation must NOT push FSM to Error")
-	require.Equal(t, finitestate.StatusRunning, server.GetState(),
-		"FSM should be back in Running so subsequent shutdown transitions stay valid")
+	require.Equal(t, finitestate.StatusStopping, server.GetState())
+	require.False(t, server.IsReady())
+	require.Nil(t, server.instance.Load())
 }

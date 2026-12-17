@@ -56,7 +56,6 @@ type fsm interface {
 	GetState() string
 	GetStateChan(ctx context.Context) <-chan string
 	Transition(state string) error
-	TransitionIfCurrentState(state, targetState string) error
 	SetState(state string) error
 	TransitionBool(state string) bool
 }
@@ -73,6 +72,7 @@ type Runner struct {
 	configMu       sync.Mutex
 	configCallback ConfigCallback
 
+	reloadMu sync.Mutex // TryLock drops overlapping reloads, including while the callback runs
 	reloadCh chan *reloadReq
 
 	// instance holds the live HttpServer alongside its one-shot
@@ -102,16 +102,11 @@ type serverInstance struct {
 	errCh chan error
 }
 
-// reloadReq carries an accepted reload from Reload(ctx) into Run's event loop
-// so executeReload runs with runCtx (matching the runner's lifetime) rather
-// than the caller's ctx. result is the result channel: Run sends the reload
-// outcome on it (nil on success, non-nil on failure) — including from
-// drainReloadCh on Run exit, which sends the abandonment sentinel — so a
-// caller blocked on the receive always unblocks with a meaningful value. The
-// channel doubles as both the completion signal and the error carrier; no
-// shared mutable field needed.
+// An unbuffered handoff guarantees Run accepts each request before its
+// caller starts waiting for the result.
 type reloadReq struct {
 	cfg    *Config
+	err    error
 	result chan error
 }
 
@@ -124,7 +119,7 @@ func NewRunner(opts ...Option) (*Runner, error) {
 		lc:       lifecycle.New(),
 		name:     "",
 		config:   atomic.Pointer[Config]{},
-		reloadCh: make(chan *reloadReq, 1),
+		reloadCh: make(chan *reloadReq),
 		logger:   logger,
 	}
 
@@ -178,11 +173,6 @@ func (r *Runner) String() string {
 // Run starts the HTTP server and handles its lifecycle. It transitions through
 // FSM states and returns when the server is stopped or encounters an error.
 func (r *Runner) Run(ctx context.Context) error {
-	// Defer order matters: drainReloadCh runs LAST so it catches any reload
-	// request that arrived after lc.done() closed DoneCh but before this
-	// function returned. lc.done() runs before drainReloadCh so DoneCh-based
-	// callers see the runner as stopped while we drain stragglers.
-	defer r.drainReloadCh()
 	done := r.lc.Started()
 	defer done()
 
@@ -200,6 +190,11 @@ func (r *Runner) Run(ctx context.Context) error {
 	r.mutex.Unlock()
 
 	if err != nil {
+		// A termination signal can cancel the probe while the supervisor
+		// is waiting for startup. boot has already removed the instance.
+		if errors.Is(err, ErrServerBoot) && errors.Is(err, runCtx.Err()) {
+			return r.fsm.SetState(finitestate.StatusStopped)
+		}
 		r.setStateError()
 		return fmt.Errorf("%w: %w", ErrServerBoot, err)
 	}
@@ -212,11 +207,14 @@ func (r *Runner) Run(ctx context.Context) error {
 	}
 
 	if err := r.waitForEvent(runCtx); err != nil {
+		// Cancellation during replacement has already shut down both
+		// instances. Finish the transition without a second shutdown.
+		if r.GetState() == finitestate.StatusStopping {
+			return r.fsm.Transition(finitestate.StatusStopped)
+		}
 		return err
 	}
 	runCancel()
-
-	r.drainReloadCh()
 
 	return r.shutdown(runCtx)
 }
@@ -251,32 +249,36 @@ func (r *Runner) waitForEvent(ctx context.Context) error {
 			r.setStateError()
 			return fmt.Errorf("%w: %w", ErrHttpServer, err)
 		case req := <-r.reloadCh:
-			req.result <- r.handleReload(ctx, req.cfg)
+			err := r.handleReload(ctx, req)
+			req.result <- err
+			// A failed callback leaves the old server up. A failed restart
+			// leaves no server to monitor or shut down, so fail Run too.
+			if err != nil && r.instance.Load() == nil {
+				return err
+			}
 		}
 	}
 }
 
-// handleReload runs an accepted reload request. Reload has already moved the
-// FSM from Running to Reloading, so this only completes the restart and then
-// returns the FSM to Running (or Error on real failure). Returns the reload
-// outcome so the caller (Run's event loop) owns the channel-protocol step
-// (req.result <- err).
-//
-// Cancellation (context.Canceled / DeadlineExceeded) is treated as control
-// flow, not failure: the runner is shutting down or the caller asked to
-// abort. We try to transition back to Running so Run's subsequent
-// Stopping/Stopped sequence stays valid; if that transition fails the
-// runner is already terminal and we accept whatever state it's in. The
-// cancellation error still propagates to the caller.
-func (r *Runner) handleReload(ctx context.Context, cfg *Config) error {
-	if err := r.executeReload(ctx, cfg); err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			r.logger.Debug("Reload aborted by ctx cancellation", "error", err)
-			if transErr := r.fsm.TransitionIfCurrentState(
-				finitestate.StatusReloading, finitestate.StatusRunning,
-			); transErr != nil {
-				r.logger.Debug("Could not transition Reloading→Running after ctx-cancel",
-					"error", transErr)
+// handleReload runs entirely on Run's goroutine. The replacement server's
+// lifetime follows the run context, independent of the caller of Reload.
+func (r *Runner) handleReload(ctx context.Context, req *reloadReq) error {
+	if err := r.fsm.Transition(finitestate.StatusReloading); err != nil {
+		return err
+	}
+	if req.err != nil {
+		r.setStateError()
+		return req.err
+	}
+	if err := r.executeReload(ctx, req.cfg); err != nil {
+		// Only cancellation of the run context during replacement boot
+		// is a clean stop. Internal drain and readiness timeouts are failures.
+		if errors.Is(err, ErrServerBoot) && errors.Is(err, ctx.Err()) {
+			// Typical has no Reloading -> Stopping edge. Going through
+			// Running would announce readiness with no live server.
+			if stopErr := r.fsm.SetState(finitestate.StatusStopping); stopErr != nil {
+				r.setStateError()
+				return errors.Join(err, stopErr)
 			}
 			return err
 		}
@@ -291,26 +293,6 @@ func (r *Runner) handleReload(ctx context.Context, cfg *Config) error {
 		return err
 	}
 	return nil
-}
-
-// drainReloadCh sends an abandonment error on req.result for any reload
-// request still buffered in reloadCh after Run's select loop exits. Without
-// this, a Reload caller blocked on the receive would only unblock via
-// lc.DoneCh() in its outer select — sending here makes the protocol explicit
-// and unblocks the caller's result branch deterministically.
-func (r *Runner) drainReloadCh() {
-	for {
-		select {
-		case req := <-r.reloadCh:
-			// Surface the abandonment via req.result so Reload's
-			// <-req.result branch returns a non-nil error per T3.1.
-			// Without this, an accepted-then-drained reload would
-			// silently look like success.
-			req.result <- ErrReloadAbandoned
-		default:
-			return
-		}
-	}
 }
 
 // Stop signals the HTTP server to begin graceful shutdown and blocks until
@@ -485,6 +467,15 @@ func (r *Runner) getConfig() (*Config, error) {
 	}
 
 	r.logger.Debug("Loading new config via callback")
+	newConfig, err := r.loadConfig()
+	if err != nil {
+		return nil, err
+	}
+	r.setConfig(newConfig)
+	return newConfig, nil
+}
+
+func (r *Runner) loadConfig() (*Config, error) {
 	newConfig, err := r.configCallback()
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrConfigCallback, err)
@@ -492,8 +483,6 @@ func (r *Runner) getConfig() (*Config, error) {
 	if newConfig == nil {
 		return nil, ErrConfigCallbackNil
 	}
-
-	r.setConfig(newConfig)
 	return newConfig, nil
 }
 
