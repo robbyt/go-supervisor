@@ -40,6 +40,30 @@ func (s *syncBuffer) String() string {
 	return s.buf.String()
 }
 
+func TestSIGHUPWaitsForStartup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		service := mocks.NewMockRunnableWithReadiness()
+		service.On("IsReady").Return(true).Once()
+		service.On("Reload", mock.Anything).Return(nil).Once()
+		p := newTestPIDZero(t, WithRunnables(service))
+		defer p.cancel()
+		p.wg.Go(p.startReloadManager)
+
+		p.SendSignal(syscall.SIGHUP)
+		require.NoError(t, p.blockUntilRunnableReady(service))
+		synctest.Wait()
+		service.AssertNumberOfCalls(t, "Reload", 0)
+
+		done := make(chan error, 1)
+		go func() { done <- p.reap() }()
+		synctest.Wait()
+		service.AssertExpectations(t)
+		p.SendSignal(syscall.SIGTERM)
+		require.NoError(t, <-done)
+		p.wg.Wait()
+	})
+}
+
 func TestReloadAllWithoutTargets(t *testing.T) {
 	// Expose just Runnable, hiding the mock's Reload method.
 	service := mocks.NewMockRunnable()

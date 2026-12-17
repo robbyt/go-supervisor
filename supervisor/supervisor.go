@@ -53,6 +53,7 @@ type PIDZero struct {
 	runnables          []Runnable
 	reloadables        []reloadableRunnable
 	signalChan         chan os.Signal
+	pendingHUP         bool // owned by Run, coalesced until startup completes
 	errorChan          chan error
 	wg                 sync.WaitGroup
 	cancel             context.CancelFunc
@@ -526,9 +527,7 @@ func (p *PIDZero) handleSignal(sig os.Signal) {
 	case syscall.SIGINT, syscall.SIGTERM:
 		p.cancel()
 	case syscall.SIGHUP:
-		if len(p.reloadables) > 0 && p.ctx.Err() == nil {
-			go p.ReloadAll()
-		}
+		p.pendingHUP = true
 	default:
 		p.logger.Debug("Unhandled signal received", "signal", sig)
 	}
@@ -537,6 +536,14 @@ func (p *PIDZero) handleSignal(sig os.Signal) {
 // reap waits for a termination signal, cancellation, or the first service error.
 func (p *PIDZero) reap() error {
 	for {
+		// The readiness loop also consumes signals. Defer SIGHUP until all
+		// services are launched, so a failed startup never reloads a later one.
+		if p.pendingHUP {
+			p.pendingHUP = false
+			if len(p.reloadables) > 0 && p.ctx.Err() == nil {
+				go p.ReloadAll()
+			}
+		}
 		select {
 		case err := <-p.errorChan:
 			return err
