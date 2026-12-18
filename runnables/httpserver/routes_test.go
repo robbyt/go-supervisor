@@ -17,6 +17,42 @@ func testRoute(t *testing.T, name, path string, handler http.HandlerFunc) Route 
 	return *route
 }
 
+func TestRoutesOwnTheirMiddlewareChains(t *testing.T) {
+	t.Parallel()
+
+	shared := make([]HandlerFunc, 1, 2)
+	shared[0] = func(p *RequestProcessor) { p.Next() }
+	a, err := NewRouteFromHandlerFunc("a", "/a", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+	}, shared...)
+	require.NoError(t, err)
+
+	buildB := func() {
+		_, err := NewRouteFromHandlerFunc("b", "/b", http.NotFound, shared...)
+		assert.NoError(t, err)
+	}
+	serveA := func() {
+		rec := httptest.NewRecorder()
+		a.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/a", nil))
+		assert.Equal(t, http.StatusCreated, rec.Code)
+	}
+
+	buildB()
+	serveA()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 100 {
+			buildB()
+		}
+	}()
+	for range 100 {
+		serveA()
+	}
+	<-done
+}
+
 func TestNewRoute_Internal(t *testing.T) {
 	t.Parallel()
 
