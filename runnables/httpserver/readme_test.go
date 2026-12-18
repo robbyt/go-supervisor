@@ -6,19 +6,20 @@
 // Examples follow Go's godoc convention `ExampleHandlerFunc_<suffix>`,
 // where the suffix maps to the README subsection: `timing` for
 // "Two-Phase Execution", `auth` for "When to Abort", `metrics` for
-// "Example: Metrics Middleware". No Output comment is needed because
+// "Metrics middleware". No Output comment is needed because
 // we only care that the snippets compile against the current httpserver
 // API.
 package httpserver_test
 
 import (
+	"log/slog"
 	"net/http"
 	"time"
 
 	"github.com/robbyt/go-supervisor/runnables/httpserver"
 )
 
-// Mirrors the "Two-Phase Execution" snippet that sets X-Process-Time.
+// Mirrors the "Two-Phase Execution" snippet that logs elapsed time.
 func newTimingMiddleware() httpserver.HandlerFunc {
 	return func(rp *httpserver.RequestProcessor) {
 		start := time.Now()
@@ -26,7 +27,7 @@ func newTimingMiddleware() httpserver.HandlerFunc {
 		rp.Next()
 
 		duration := time.Since(start)
-		rp.Writer().Header().Set("X-Process-Time", duration.String())
+		slog.Debug("Request complete", "duration", duration)
 	}
 }
 
@@ -54,7 +55,7 @@ func ExampleHandlerFunc_auth() {
 }
 
 // readmeRecorder mirrors the Recorder interface in the README's
-// "Example: Metrics Middleware" subsection.
+// "Metrics middleware" subsection.
 type readmeRecorder interface {
 	Observe(method, path string, status int, duration time.Duration)
 }
