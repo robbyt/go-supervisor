@@ -13,13 +13,13 @@ func (r *Runner) GetState() string {
 
 // GetStateChan returns a channel that receives state updates.
 func (r *Runner) GetStateChan(ctx context.Context) <-chan string {
-	return r.fsm.GetStateChan(ctx)
+	return r.fsm.GetStateChanWithBuffer(ctx, r.stateChanBufferSize)
 }
 
 // GetStateChanWithTimeout returns a channel that emits state changes from the Runner.
 // The channel is closed when the provided context is canceled.
 func (r *Runner) GetStateChanWithTimeout(ctx context.Context) <-chan string {
-	return r.fsm.GetStateChan(ctx)
+	return r.GetStateChan(ctx)
 }
 
 // IsReady reports whether the cluster has finished its startup phase.

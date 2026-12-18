@@ -19,6 +19,7 @@ package supervisor
 import (
 	"context"
 	"errors"
+	"maps"
 	"sync"
 	"time"
 )
@@ -74,26 +75,20 @@ func (p *PIDZero) GetStateMap() StateMap {
 // when any runnable's state is updated. A callback function is returned that should be called
 // to remove the channel from the list of subscribers when it is no longer needed.
 //
-// GetStateMap is called inside subscriberMutex on purpose, asymmetric with
-// broadcastState's split. The mutex serializes registration with broadcasts
-// so a new subscriber cannot miss the first transition that fires between
-// "snapshot computed" and "channel registered" — they either get the
-// pre-broadcast snapshot AND every subsequent broadcast, or they wait for the
-// in-flight broadcast to complete and then receive a fresh snapshot. A slow
-// GetState() implementation will stall this method; runnables should keep
-// GetState() fast and non-blocking.
+// Serialize the initial snapshot with broadcasts, so a subscriber cannot
+// miss a transition between reading the state and registering its channel.
+// Unsubscribe never needs to wait for a runnable's GetState method.
 func (p *PIDZero) AddStateSubscriber(ch chan StateMap) func() {
+	p.snapshotMutex.Lock()
+	defer p.snapshotMutex.Unlock()
+	initial := p.GetStateMap()
+
 	p.subscriberMutex.Lock()
 	defer p.subscriberMutex.Unlock()
-
-	p.stateSubscribers.Store(ch, struct{}{})
-
-	// Build the snapshot before the select. Per Go spec, expressions in
-	// select case clauses are evaluated on entering the select regardless
-	// of which branch fires; extracting the call makes that explicit.
-	initial := p.GetStateMap()
+	p.stateSubscribers[ch] = nil
 	select {
-	case ch <- initial:
+	case ch <- maps.Clone(initial):
+		p.stateSubscribers[ch] = initial
 		p.logger.Debug("Sent initial state to subscriber")
 	default:
 		p.logger.Warn(
@@ -144,64 +139,43 @@ func (p *PIDZero) unsubscribeState(ch chan StateMap) {
 	p.subscriberMutex.Lock()
 	defer p.subscriberMutex.Unlock()
 
-	p.stateSubscribers.Delete(ch)
+	delete(p.stateSubscribers, ch)
 }
 
-// broadcastState sends a fresh state snapshot to all subscribers. The snapshot
-// is built before acquiring subscriberMutex so a slow GetState() implementation
-// in one runnable doesn't stall subscribe/unsubscribe operations on other
-// goroutines; the mutex is held only for the iteration over subscribers.
-//
-// Fast-path: if there are no subscribers, return without computing the
-// snapshot. broadcastState is called on every Stateable transition; skipping
-// the GetState() pass when nobody is listening avoids wasted work in the
-// common case where state monitoring is enabled but nothing has subscribed.
+// broadcastState takes a fresh snapshot for subscribers, including when a
+// monitor first subscribes. Serialize reads with delivery so a slow snapshot
+// cannot arrive after a newer one. Keep user-owned maps separate from the
+// snapshots used to suppress duplicate notifications.
 func (p *PIDZero) broadcastState() {
-	var hasSubscriber bool
-	p.stateSubscribers.Range(func(_, _ any) bool {
-		hasSubscriber = true
-		return false // stop on first
-	})
-	if !hasSubscriber {
-		return
-	}
+	p.snapshotMutex.Lock()
+	defer p.snapshotMutex.Unlock()
 
-	stateMap := p.GetStateMap()
-	if len(stateMap) == 0 {
-		p.logger.Debug("No state to broadcast; no Stateable runnables")
+	p.subscriberMutex.Lock()
+	empty := len(p.stateSubscribers) == 0
+	p.subscriberMutex.Unlock()
+	if empty {
 		return
 	}
+	current := p.GetStateMap()
 
 	p.subscriberMutex.Lock()
 	defer p.subscriberMutex.Unlock()
-
-	p.stateSubscribers.Range(func(key, value any) bool {
-		ch, ok := key.(chan StateMap)
-		if !ok {
-			p.logger.Warn("stateSubscribers key is not a chan StateMap; skipping", "key", key)
-			return true
+	for ch, previous := range p.stateSubscribers {
+		if maps.Equal(previous, current) {
+			continue
 		}
 		select {
-		case ch <- stateMap:
-			p.logger.Debug("Sent state update to subscriber")
+		case ch <- maps.Clone(current):
+			p.stateSubscribers[ch] = current
 		default:
 			p.logger.Warn("Subscriber channel is full; skipping broadcast")
 		}
-		return true // continue iteration
-	})
+	}
 }
 
-// startStateMonitor spawns one goroutine per Stateable runnable to forward
-// state transitions to subscribers. Each goroutine subscribes to the runnable's
-// state channel via GetStateChan, captures the initial state pushed on
-// subscription as the dedup baseline (without broadcasting it — subscribers
-// already receive the initial snapshot from AddStateSubscriber), and then
-// broadcasts each subsequent transition that differs from the previous one.
-//
-// State queries (GetStateMap, GetCurrentState, GetCurrentStates) read live
-// from each runnable's GetState(); the supervisor does not cache state. The
-// monitor exists solely to push transitions to subscribers, not to maintain
-// a state cache.
+// startStateMonitor spawns one goroutine per Stateable runnable. The first
+// observation reconciles subscribers that registered before startup. Queries
+// still read live state directly from each runnable.
 //
 // Shutdown: when the supervisor context is canceled, startStateMonitor waits up to
 // p.stateMonitorShutdownTimeout (default 5s, configurable via
@@ -239,6 +213,8 @@ func (p *PIDZero) monitorStateable(r Runnable, s Stateable, wg *sync.WaitGroup) 
 		return
 	}
 
+	p.broadcastState()
+
 	for {
 		select {
 		case <-p.ctx.Done():
@@ -266,9 +242,8 @@ func (p *PIDZero) monitorStateable(r Runnable, s Stateable, wg *sync.WaitGroup) 
 
 // consumeInitialState reads the first value pushed on stateChan after subscription.
 // Stateable FSMs emit their current state on subscribe, so this captures the
-// runnable's starting state to use as the dedup baseline. The value is NOT
-// broadcast — subscribers receive the initial state via AddStateSubscriber's own
-// snapshot send. Returns ("", false) if the supervisor context cancels or the
+// runnable's starting state to use as the dedup baseline. Returns ("", false)
+// if the supervisor context cancels or the
 // channel closes before the first state arrives.
 func (p *PIDZero) consumeInitialState(r Runnable, stateChan <-chan string) (string, bool) {
 	select {

@@ -24,10 +24,10 @@ func TestStateDeduplication(t *testing.T) {
 		runnable := mocks.NewMockRunnableWithStateable()
 		runnable.On("String").Return("test-runnable")
 		runnable.On("GetStateChan", mock.Anything).Return(stateChan)
-		// One GetState per snapshot: AddStateSubscriber + one per transition
+		// One GetState per snapshot: registration, reconciliation, then each transition
 		// broadcast (running, stopped, error). Duplicates are deduplicated
 		// upstream and never reach broadcastState.
-		runnable.On("GetState").Return("initial").Once()
+		runnable.On("GetState").Return("initial").Twice()
 		runnable.On("GetState").Return("running").Once()
 		runnable.On("GetState").Return("stopped").Once()
 		runnable.On("GetState").Return("error").Once()
@@ -98,6 +98,7 @@ func TestStateDeduplication(t *testing.T) {
 		<-collectDone
 
 		t.Logf("State broadcast counts: %+v", statesReceived)
+		assert.Equal(t, 1, statesReceived["initial"])
 
 		assert.Equal(
 			t, 1, statesReceived["running"],

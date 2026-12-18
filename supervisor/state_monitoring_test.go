@@ -30,9 +30,9 @@ func TestPIDZero_StartStateMonitor(t *testing.T) {
 		stateChan := make(chan string, 5)
 		mockStateable.On("GetStateChan", mock.Anything).Return(stateChan).Once()
 		// GetState is called once per snapshot: AddStateSubscriber initial
-		// send, then once per broadcast. Sequenced to mirror the values
+		// send, initial reconciliation, then once per broadcast. Sequenced to mirror the values
 		// pushed on stateChan.
-		mockStateable.On("GetState").Return("initial").Once()
+		mockStateable.On("GetState").Return("initial").Twice()
 		mockStateable.On("GetState").Return("running").Once()
 		mockStateable.On("GetState").Return("stopping")
 
@@ -46,10 +46,7 @@ func TestPIDZero_StartStateMonitor(t *testing.T) {
 		pid0.wg.Go(pid0.startStateMonitor)
 		synctest.Wait()
 
-		// The first value is consumed by consumeInitialState as the dedup
-		// baseline (not broadcast — subscribers already received an initial
-		// snapshot via AddStateSubscriber). Subsequent values are real
-		// transitions and trigger broadcasts.
+		// Reconciliation should suppress the unchanged initial state.
 		stateChan <- "initial"
 		stateChan <- "running"
 		stateChan <- "stopping"
@@ -87,7 +84,7 @@ func TestPIDZero_SubscribeStateChanges(t *testing.T) {
 		stateChan := make(chan string, 2)
 		mockService.On("GetStateChan", mock.Anything).Return(stateChan).Once()
 		mockService.On("String").Return("mock-service")
-		mockService.On("GetState").Return("initial").Once()
+		mockService.On("GetState").Return("initial").Twice()
 		mockService.On("GetState").Return("running")
 
 		pid0, err := New(WithContext(ctx), WithRunnables(mockService))
@@ -361,4 +358,40 @@ func TestConsumeInitialState_CtxCancelsDuringWait(t *testing.T) {
 		assert.False(t, ok, "should return ok=false when ctx cancels before first state")
 		assert.Empty(t, state, "should return empty state when ctx cancels before first state")
 	})
+}
+
+// Hold the initial channel value until Run has changed the live state.
+// No further transition will arrive to repair a stale initial snapshot.
+func TestSubscriptionConvergesWhenRunBeatsStateMonitor(t *testing.T) {
+	started := make(chan struct{})
+	service := mocks.NewMockRunnableWithStateable()
+	service.On("String").Return("worker")
+	service.On("GetState").Return("New").Once()
+	service.On("GetState").Return("Running")
+	service.On("IsReady").Return(true).Maybe()
+	service.On("Stop").Once()
+	service.On("Run", mock.Anything).Run(func(args mock.Arguments) {
+		close(started)
+		<-args.Get(0).(context.Context).Done()
+	}).Return(nil).Once()
+	first := make(chan string, 1)
+	service.On("GetStateChan", mock.Anything).Run(func(mock.Arguments) {
+		<-started
+		first <- "Running"
+	}).Return(first).Once()
+	p := newTestPIDZero(t, WithRunnables(service))
+	defer p.Shutdown()
+	updates, err := p.SubscribeStateChanges(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, "New", (<-updates)["worker"])
+	done := startPIDZeroRun(t, p)
+	select {
+	case snapshot := <-updates:
+		require.Equal(t, StateMap{"worker": "Running"}, snapshot)
+	case <-time.After(time.Second):
+		t.Fatal("subscriber missed startup")
+	}
+	p.Shutdown()
+	requirePIDZeroRunDone(t, done, time.Second)
+	service.AssertExpectations(t)
 }

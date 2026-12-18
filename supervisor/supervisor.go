@@ -64,7 +64,8 @@ type PIDZero struct {
 	shuttingDown       bool
 	subscribeSignals   []os.Signal
 	reloadListener     chan struct{}
-	stateSubscribers   sync.Map
+	stateSubscribers   map[chan StateMap]StateMap // last delivered snapshot per subscriber
+	snapshotMutex      sync.Mutex
 	subscriberMutex    sync.Mutex
 
 	startupTimeout              time.Duration
@@ -194,6 +195,7 @@ func New(opts ...Option) (*PIDZero, error) {
 		cancel:                      cancel,
 		subscribeSignals:            defaultSignals,
 		reloadListener:              make(chan struct{}),
+		stateSubscribers:            make(map[chan StateMap]StateMap),
 		startupTimeout:              DefaultStartupTimeout,
 		startupInitial:              DefaultStartupInitial,
 		shutdownTimeout:             DefaultShutdownTimeout,
