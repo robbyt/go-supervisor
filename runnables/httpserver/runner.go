@@ -93,6 +93,7 @@ type Runner struct {
 // sync.Once between operations" pattern flagged in the audit.
 type serverInstance struct {
 	server    HttpServer
+	addr      string
 	closeOnce sync.Once
 	// errCh receives this instance's ListenAndServe error (if any). It is
 	// per-instance on purpose: the error belongs to the server that produced
@@ -147,6 +148,16 @@ func NewRunner(opts ...Option) (*Runner, error) {
 	}
 
 	return r, nil
+}
+
+// ListenAddr returns the current instance's listen address, including the
+// assigned port when the default server binds port zero. Wait for IsReady
+// before dialing. It returns an empty string when there is no instance.
+func (r *Runner) ListenAddr() string {
+	if inst := r.instance.Load(); inst != nil {
+		return inst.addr
+	}
+	return ""
 }
 
 // String returns a string representation of the HTTPServer instance
@@ -373,7 +384,7 @@ func (r *Runner) boot(ctx context.Context) error {
 		originalCfg.ListenAddr,
 		originalCfg.Routes,
 		WithConfigCopy(originalCfg), // Copy all other settings
-		WithRequestContext(ctx),
+		WithRequestContext(originalCfg.baseContext(ctx)),
 	)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrCreateConfig, err)
@@ -390,7 +401,21 @@ func (r *Runner) boot(ctx context.Context) error {
 	if serverImpl == nil {
 		return fmt.Errorf("%w: server creator returned nil", ErrServerBoot)
 	}
-	inst := &serverInstance{server: serverImpl, errCh: make(chan error, 1)}
+	serve := serverImpl.ListenAndServe
+	if server, ok := serverImpl.(*http.Server); ok {
+		// ListenAndServe hides the listener. Bind port zero here so the
+		// readiness probe can dial the socket that will actually serve.
+		if _, port, err := net.SplitHostPort(listenAddr); err == nil && port == "0" {
+			var lc net.ListenConfig
+			listener, err := lc.Listen(ctx, "tcp", listenAddr)
+			if err != nil {
+				return fmt.Errorf("%w: %w", ErrServerBoot, err)
+			}
+			listenAddr = listener.Addr().String()
+			serve = func() error { return server.Serve(listener) }
+		}
+	}
+	inst := &serverInstance{server: serverImpl, addr: listenAddr, errCh: make(chan error, 1)}
 	r.instance.Store(inst)
 
 	r.logger.Debug("Starting HTTP server",
@@ -406,7 +431,7 @@ func (r *Runner) boot(ctx context.Context) error {
 	// error goes to this instance's own channel, so a late error from a
 	// superseded server can never reach the current instance's path.
 	go func() {
-		if err := inst.server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := serve(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			inst.errCh <- err
 		}
 		r.logger.Debug("HTTP server stopped", "listenOn", listenAddr)
@@ -420,16 +445,7 @@ func (r *Runner) boot(ctx context.Context) error {
 		return fmt.Errorf("%w: %w", ErrServerBoot, err)
 	}
 
-	// Retrieve actual listening address for port 0 assignments.
-	// Reuse the local `inst` captured at boot — it's still the live
-	// instance because boot serializes with stopServer via r.mutex.
-	actualAddr := listenAddr
-	if tcpAddr, ok := inst.server.(interface{ Addr() net.Addr }); ok && tcpAddr.Addr() != nil {
-		actualAddr = tcpAddr.Addr().String()
-	}
-
-	r.logger.Debug("HTTP server is ready",
-		"addr", actualAddr)
+	r.logger.Debug("HTTP server is ready", "addr", listenAddr)
 
 	return nil
 }

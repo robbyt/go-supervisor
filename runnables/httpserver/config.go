@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"reflect"
 	"time"
 )
 
@@ -96,14 +97,36 @@ func WithServerCreator(creator ServerCreator) ConfigOption {
 	}
 }
 
-// WithRequestContext sets the context that will be propagated to all request handlers
-// via http.Server's BaseContext. This allows handlers to be aware of server shutdown.
+// WithRequestContext supplies values to handlers on the default server.
+// Configured values take precedence over values from Run. Run controls
+// deadlines and cancellation, including after a reload.
 func WithRequestContext(ctx context.Context) ConfigOption {
 	return func(c *Config) {
 		if ctx != nil {
 			c.context = ctx
 		}
 	}
+}
+
+type requestContext struct {
+	context.Context
+	values context.Context
+}
+
+func (c requestContext) Value(key any) any {
+	if value := c.values.Value(key); value != nil {
+		return value
+	}
+	return c.Context.Value(key)
+}
+
+func (c *Config) baseContext(runCtx context.Context) context.Context {
+	if c.context == nil || c.context == context.Background() {
+		return runCtx
+	}
+	// Strip cancellation metadata from the value source so context.Cause
+	// and child contexts follow Run, even if the value source is canceled.
+	return requestContext{Context: runCtx, values: context.WithoutCancel(c.context)}
 }
 
 // WithConfigCopy creates a ConfigOption that copies most settings from the source config
@@ -227,6 +250,18 @@ func (c *Config) String() string {
 // Equal compares this Config with another and returns true if they are equivalent.
 func (c *Config) Equal(other *Config) bool {
 	if other == nil {
+		return false
+	}
+
+	if c == other {
+		return true
+	}
+	// Changing only the request context must also refresh BaseContext.
+	// A custom context may contain a map or slice and lack Go equality.
+	if c.context != nil && !reflect.ValueOf(c.context).Comparable() {
+		return false
+	}
+	if c.context != other.context {
 		return false
 	}
 

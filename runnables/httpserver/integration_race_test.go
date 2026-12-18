@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/robbyt/go-supervisor/internal/networking"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -43,10 +42,8 @@ func testSingleRunnerRaceCondition(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	addr := fmt.Sprintf("127.0.0.1:%d", networking.GetRandomPort(t))
-
 	callback := func() (*Config, error) {
-		return NewConfig(addr, Routes{*route})
+		return NewConfig("127.0.0.1:0", Routes{*route})
 	}
 
 	runner, err := NewRunner(WithConfigCallback(callback))
@@ -63,7 +60,9 @@ func testSingleRunnerRaceCondition(t *testing.T) {
 		return runner.IsReady()
 	}, 5*time.Second, 10*time.Millisecond, "Server should report as running")
 
-	conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
+	addr := runner.ListenAddr()
+	require.NotEqual(t, "127.0.0.1:0", addr)
+	conn, err := net.DialTimeout("tcp", addr, time.Second)
 	require.NoError(t, err, "TCP connection should succeed when IsReady() returns true")
 
 	if conn != nil {
@@ -108,10 +107,8 @@ func TestIntegration_FullLifecycle(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	addr := fmt.Sprintf("127.0.0.1:%d", networking.GetRandomPort(t))
-
 	callback := func() (*Config, error) {
-		return NewConfig(addr, Routes{*route})
+		return NewConfig("127.0.0.1:0", Routes{*route})
 	}
 
 	runner, err := NewRunner(WithConfigCallback(callback))
@@ -119,8 +116,10 @@ func TestIntegration_FullLifecycle(t *testing.T) {
 
 	assert.Equal(t, "New", runner.GetState())
 	assert.False(t, runner.IsReady())
+	assert.Empty(t, runner.ListenAddr())
 
 	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	runErr := make(chan error, 1)
 	go func() {
 		runErr <- runner.Run(ctx)
@@ -135,7 +134,9 @@ func TestIntegration_FullLifecycle(t *testing.T) {
 		return runner.IsReady() && runner.GetState() == "Running"
 	}, 5*time.Second, 50*time.Millisecond, "Should transition to Running")
 
-	conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
+	addr := runner.ListenAddr()
+	require.NotEqual(t, "127.0.0.1:0", addr)
+	conn, err := net.DialTimeout("tcp", addr, time.Second)
 	require.NoError(t, err, "TCP should be available when Running")
 	require.NoError(t, conn.Close())
 	client := &http.Client{Timeout: 1 * time.Second}
@@ -165,4 +166,5 @@ func TestIntegration_FullLifecycle(t *testing.T) {
 	}, 1*time.Second, 10*time.Millisecond, "Should be Stopped")
 
 	assert.False(t, runner.IsReady())
+	assert.Empty(t, runner.ListenAddr())
 }
