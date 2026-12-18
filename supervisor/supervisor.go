@@ -51,6 +51,7 @@ const (
 type PIDZero struct {
 	ctx                context.Context
 	runnables          []Runnable
+	reloadables        []reloadableRunnable
 	signalChan         chan os.Signal
 	errorChan          chan error
 	wg                 sync.WaitGroup
@@ -205,6 +206,11 @@ func New(opts ...Option) (*PIDZero, error) {
 		return nil, fmt.Errorf("no runnables provided")
 	}
 	p.errorChan = make(chan error, len(p.runnables)*2)
+	for _, r := range p.runnables {
+		if target, ok := r.(reloadableRunnable); ok {
+			p.reloadables = append(p.reloadables, target)
+		}
+	}
 
 	return p, nil
 }
@@ -222,12 +228,8 @@ func (p *PIDZero) Run() error {
 	}()
 	p.listenForSignals()
 
-	// Start a single reload manager if any runnable is reloadable
-	for _, r := range p.runnables {
-		if _, ok := r.(Reloadable); ok {
-			p.wg.Go(p.startReloadManager)
-			break
-		}
+	if len(p.reloadables) > 0 {
+		p.wg.Go(p.startReloadManager)
 	}
 
 	// Start a single state monitor if any runnable reports state

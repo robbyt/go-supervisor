@@ -87,6 +87,7 @@ type Readiness interface {
 // ReloadSender represents a service that can trigger reloads.
 type ReloadSender interface {
 	// GetReloadTrigger returns a channel that emits signals when a reload is requested.
+	// Closing the channel retires this sender without requesting another reload.
 	GetReloadTrigger() <-chan struct{}
 }
 
