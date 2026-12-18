@@ -109,7 +109,7 @@ func TestShutdownDrainsConfigSiphon(t *testing.T) {
 				// the time runErr fires the drain has already exited
 				// — no lingering background goroutine for the bubble
 				// cleanup to trip on.
-				<-runErr
+				require.NoError(t, <-runErr)
 
 				// All senders must have completed. Without the drain
 				// (bug), these stay parked and synctest reports a
@@ -161,7 +161,7 @@ func TestDrainExitsWhenSiphonClosed(t *testing.T) {
 		// fix the drain observes !ok and exits; with the bug the drain
 		// stays runnable and synctest will surface a deadlock when the
 		// bubble cleanup runs.
-		<-runErr
+		require.NoError(t, <-runErr)
 	})
 }
 
@@ -227,7 +227,7 @@ func TestDrainExitsOnShutdownTimeout(t *testing.T) {
 		// shutdownTimeout fires. If the deadline didn't bound the drain,
 		// the continuous publisher would keep it alive forever and this
 		// receive would deadlock under synctest.
-		<-runErr
+		require.NoError(t, <-runErr)
 
 		// Publisher's next send is now parked (no consumer). Sample
 		// what it managed to deliver before the deadline fired.

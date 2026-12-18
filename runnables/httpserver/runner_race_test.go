@@ -103,7 +103,7 @@ func TestConcurrentReloadsRaceCondition(t *testing.T) {
 
 	cancel()
 
-	<-errChan
+	require.NoError(t, <-errChan)
 }
 
 // TestRunnerRaceConditions verifies that there are no race conditions in the boot and stopServer methods
@@ -161,7 +161,7 @@ func TestRunnerRaceConditions(t *testing.T) {
 
 	runner.Stop()
 
-	<-errChan
+	require.NoError(t, <-errChan)
 }
 
 // TestGetConfig_ConcurrentAccess attempts to prove a race condition in getConfig()

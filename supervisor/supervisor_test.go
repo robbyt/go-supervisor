@@ -326,8 +326,8 @@ func TestBlockUntilRunnableReady(t *testing.T) {
 		// Verify the error channel doesn't have any remaining errors
 		// since blockUntilRunnableReady should have consumed it
 		select {
-		case <-sv.errorChan:
-			t.Fatal("Error channel should not have remaining errors")
+		case extra := <-sv.errorChan:
+			t.Fatalf("unexpected additional error: %v", extra)
 		default:
 			// This is expected - error was consumed by blockUntilRunnableReady
 		}

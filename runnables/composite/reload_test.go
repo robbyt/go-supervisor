@@ -1622,7 +1622,8 @@ func TestCompositeRunner_ReloadAfterStop(t *testing.T) {
 
 	cancel()
 	select {
-	case <-runErr:
+	case err := <-runErr:
+		require.NoError(t, err)
 	case <-time.After(2 * time.Second):
 		t.Fatal("Run did not return after ctx cancel")
 	}
@@ -1714,7 +1715,8 @@ func TestCompositeRunner_ReloadWaitsThroughCallerCtxCancel(t *testing.T) {
 
 		runCancel()
 		select {
-		case <-runErr:
+		case err := <-runErr:
+			require.NoError(t, err)
 		case <-time.After(2 * time.Second):
 			t.Fatal("Run did not return after ctx cancel")
 		}
@@ -1783,7 +1785,8 @@ func TestCompositeRunner_PreCancelledReloadCtx(t *testing.T) {
 
 	runCancel()
 	select {
-	case <-runErr:
+	case err := <-runErr:
+		require.NoError(t, err)
 	case <-time.After(2 * time.Second):
 		t.Fatal("Run did not return after ctx cancel")
 	}
@@ -1831,7 +1834,8 @@ func TestCompositeRunner_CancelledReloadDoesNotErrorState(t *testing.T) {
 
 	runCancel()
 	select {
-	case <-runErr:
+	case err := <-runErr:
+		require.NoError(t, err)
 	case <-time.After(2 * time.Second):
 		t.Fatal("Run did not return after ctx cancel")
 	}
@@ -1880,7 +1884,8 @@ func TestCompositeRunner_ReloadAfterStopDoesNotErrorState(t *testing.T) {
 
 	runCancel()
 	select {
-	case <-runErr:
+	case err := <-runErr:
+		require.NoError(t, err)
 	case <-time.After(2 * time.Second):
 		t.Fatal("Run did not return after ctx cancel")
 	}
@@ -1980,7 +1985,8 @@ func TestCompositeRunner_DrainReloadCh_OnShutdown(t *testing.T) {
 
 	runCancel()
 	select {
-	case <-runErr:
+	case err := <-runErr:
+		require.NoError(t, err)
 	case <-time.After(2 * time.Second):
 		t.Fatal("Run did not return after ctx cancel")
 	}
