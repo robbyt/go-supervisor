@@ -4,124 +4,48 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
-
-	"github.com/robbyt/go-supervisor/internal/finitestate"
 )
 
-// Reload refreshes the server configuration and restarts the HTTP server if
-// the config changed. The replacement server boots inside Run's event loop so
-// its BaseContext (used for per-request contexts) is tied to runCtx rather
-// than the caller's ctx — without this, cancelling ctx after Reload returned
-// would cancel in-flight requests on the new server.
-//
-// The caller's ctx is admission-only: it cancels the request before it has
-// been accepted by Run's loop. Once accepted, Reload waits for the restart to
-// complete (or for the runner to stop) so the caller never observes the FSM
-// in Reloading after Reload returns.
+// Reload refreshes the configuration and restarts the server if it changed.
+// Concurrent calls and calls outside the Running state are ignored. The
+// caller can cancel before dispatch. After dispatch Reload waits for the
+// result, even if the caller's context expires.
 func (r *Runner) Reload(ctx context.Context) error {
-	logger := r.logger.WithGroup("Reload")
-
-	// Fast-path: if the caller's ctx is already cancelled, bail before
-	// invoking configCallback. Honors the "admission-only" contract
-	// documented above.
-	select {
-	case <-ctx.Done():
-		logger.Debug("Reload caller ctx done before dispatch", "error", ctx.Err())
-		return ctx.Err()
-	default:
+	if err := ctx.Err(); err != nil {
+		return err
 	}
+	if !r.reloadMu.TryLock() {
+		return nil
+	}
+	defer r.reloadMu.Unlock()
 
-	if err := r.fsm.TransitionIfCurrentState(
-		finitestate.StatusRunning,
-		finitestate.StatusReloading,
-	); err != nil {
-		// Runner is in Reloading/Stopping/Stopped/Booting/Error. There's no
-		// failure of *this* reload to surface — return nil.
-		logger.Debug("Skipping reload - not in Running",
-			"current", r.fsm.GetState(), "error", err)
+	if !r.IsReady() {
 		return nil
 	}
 
-	newCfg, err := r.configCallback()
-	if err != nil {
-		logger.Error("config callback failed", "error", err)
-		r.setStateError()
-		return fmt.Errorf("%w: %w", ErrConfigCallback, err)
+	// Leave Run free to shut down while the callback loads the config.
+	// Only the event loop can move the FSM out of Running.
+	cfg, err := r.loadConfig()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
 	}
-	if newCfg == nil {
-		logger.Error("config callback returned nil")
-		r.setStateError()
-		return ErrConfigCallbackNil
-	}
-	if old := r.config.Load(); old != nil && newCfg.Equal(old) {
-		logger.Debug("Config unchanged, skipping reload")
-		if err := r.fsm.Transition(finitestate.StatusRunning); err != nil {
-			logger.Error("Failed to transition from Reloading to Running", "error", err)
-			r.setStateError()
-			return err
-		}
-		return nil
-	}
-
-	if !r.canDispatchReload(ctx, logger) {
-		// canDispatchReload returned false, so one of these channels is
-		// already closed (both are monotonic — once closed, stays closed).
-		// No default branch: the select fires immediately on whichever is
-		// ready, which gives us the specific abort reason.
-		var dispatchErr error
-		select {
-		case <-ctx.Done():
-			dispatchErr = ctx.Err()
-		case <-r.lc.DoneCh():
-			dispatchErr = ErrReloadAbandoned
-		}
-		if err := r.fsm.Transition(finitestate.StatusRunning); err != nil {
-			logger.Error("Failed to transition from Reloading to Running", "error", err)
-			r.setStateError()
-		}
-		return dispatchErr
-	}
-
-	// Buffer 1: lets Run/drain side send-and-go without coordinating with
-	// our receive. The req only ever has one writer (whichever side runs
-	// first) and one reader.
-	req := &reloadReq{cfg: newCfg, result: make(chan error, 1)}
-	select {
-	case r.reloadCh <- req:
-		// Accepted. Wait for Run's event loop (or drainReloadCh on Run
-		// exit) to send the outcome on req.result. Caller's ctx is
-		// intentionally ignored here: returning while Run is still
-		// restarting would let the caller observe FSM=Reloading after
-		// Reload returned.
-		return <-req.result
-	case <-ctx.Done():
-		logger.Debug("Reload caller ctx done before dispatch", "error", ctx.Err())
-		if err := r.fsm.Transition(finitestate.StatusRunning); err != nil {
-			logger.Error("Failed to transition from Reloading to Running", "error", err)
-			r.setStateError()
-		}
-		return ctx.Err()
-	case <-r.lc.DoneCh():
-		logger.Debug("Runner stopped before reload dispatch")
-		if err := r.fsm.Transition(finitestate.StatusRunning); err != nil {
-			logger.Error("Failed to transition from Reloading to Running", "error", err)
-			r.setStateError()
-		}
+	if !r.IsReady() {
 		return ErrReloadAbandoned
 	}
-}
+	if err == nil && cfg.Equal(r.config.Load()) {
+		return nil
+	}
 
-func (r *Runner) canDispatchReload(ctx context.Context, logger *slog.Logger) bool {
+	req := &reloadReq{cfg: cfg, err: err, result: make(chan error, 1)}
 	select {
+	case r.reloadCh <- req:
+		return <-req.result
 	case <-ctx.Done():
-		logger.Debug("Reload caller ctx done before dispatch", "error", ctx.Err())
-		return false
+		return ctx.Err()
+	case <-r.lc.StopCh():
+		return ErrReloadAbandoned
 	case <-r.lc.DoneCh():
-		logger.Debug("Runner stopped before reload dispatch")
-		return false
-	default:
-		return true
+		return ErrReloadAbandoned
 	}
 }
 

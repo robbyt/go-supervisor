@@ -213,12 +213,14 @@ func TestReloadDispatchesChangedConfigWithSynctest(t *testing.T) {
 		require.NoError(t, runner.fsm.SetState(finitestate.StatusRunning))
 
 		useUpdated = true
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
 		reloadDone := make(chan struct{})
 		go func() {
 			// assert (not require) — require.FailNow from a non-test
 			// goroutine is undefined behavior per testing docs; assert
 			// just records the failure.
-			assert.NoError(t, runner.Reload(t.Context()))
+			assert.ErrorIs(t, runner.Reload(ctx), assert.AnError)
 			close(reloadDone)
 		}()
 
@@ -233,7 +235,14 @@ func TestReloadDispatchesChangedConfigWithSynctest(t *testing.T) {
 		select {
 		case req := <-runner.reloadCh:
 			assert.Same(t, updatedCfg, req.cfg)
-			req.result <- nil
+			cancel()
+			synctest.Wait()
+			select {
+			case <-reloadDone:
+				t.Fatal("an accepted reload must wait for its result despite caller cancellation")
+			default:
+			}
+			req.result <- assert.AnError
 		default:
 			t.Fatal("changed reload should dispatch to the Run event loop")
 		}
@@ -252,67 +261,62 @@ func TestReloadDispatchesChangedConfigWithSynctest(t *testing.T) {
 	})
 }
 
-func TestReloadFSMAdmissionSerializesConfigCallback(t *testing.T) {
+func TestReloadShutdownDuringConfigCallback(t *testing.T) {
 	t.Parallel()
 
-	initialCfg := createReloadTestConfig(t, ":0", "/", time.Second)
-	updatedCfg := createReloadTestConfig(t, ":0", "/", 2*time.Second)
+	addr := fmt.Sprintf("127.0.0.1:%d", networking.GetRandomPort(t))
+	initial := createReloadTestConfig(t, addr, "/", time.Second)
+	updated := createReloadTestConfig(t, addr, "/", 2*time.Second)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
 
-	var callbackCalls atomic.Int32
-	var reloadCallbackCalls atomic.Int32
-	callbackEntered := make(chan struct{})
-	releaseCallback := make(chan struct{})
-
+	var calls atomic.Int32
 	runner, err := NewRunner(WithConfigCallback(func() (*Config, error) {
-		if callbackCalls.Add(1) == 1 {
-			return initialCfg, nil
+		switch calls.Add(1) {
+		case 1:
+			return initial, nil
+		case 2:
+			close(entered)
+			<-release
 		}
-
-		if reloadCallbackCalls.Add(1) == 1 {
-			close(callbackEntered)
-		}
-		<-releaseCallback
-		return updatedCfg, nil
+		return updated, nil
 	}))
 	require.NoError(t, err)
-	require.NoError(t, runner.fsm.SetState(finitestate.StatusRunning))
 
-	firstReloadDone := make(chan struct{})
-	go func() {
-		// lc.Started was never called, so canDispatchReload returns false
-		// after configCallback finally returns — the first reload ends in
-		// the runner-stopped abort path. This test cares about FSM
-		// admission serialization (the second Reload below), not whether
-		// the first one succeeds.
-		assert.Error(t, runner.Reload(t.Context()))
-		close(firstReloadDone)
-	}()
+	runDone := make(chan error, 1)
+	go func() { runDone <- runner.Run(t.Context()) }()
+	require.Eventually(t, runner.IsReady, 2*time.Second, 10*time.Millisecond)
+	reloadDone := make(chan error, 1)
+	go func() { reloadDone <- runner.Reload(t.Context()) }()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("reload did not enter callback")
+	}
 
-	assert.Eventually(t, func() bool {
-		select {
-		case <-callbackEntered:
-			return true
-		default:
-			return false
-		}
-	}, time.Second, 10*time.Millisecond)
-	assert.Equal(t, int32(1), reloadCallbackCalls.Load())
-
-	// Reload while FSM is in Reloading: admission gate fails → returns nil.
+	// The original server is still running, but no second callback may run.
+	assert.True(t, runner.IsReady())
 	require.NoError(t, runner.Reload(t.Context()))
-	assert.Equal(t, int32(1), reloadCallbackCalls.Load(),
-		"second reload should not run configCallback while FSM is Reloading")
+	assert.Equal(t, int32(2), calls.Load())
 
-	close(releaseCallback)
-	assert.Eventually(t, func() bool {
-		select {
-		case <-firstReloadDone:
-			return true
-		default:
-			return false
-		}
-	}, time.Second, 10*time.Millisecond)
-	assert.Equal(t, finitestate.StatusRunning, runner.GetState())
+	go runner.Stop()
+	select {
+	case err := <-runDone:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("shutdown blocked by reload callback")
+	}
+	unblock()
+	select {
+	case err := <-reloadDone:
+		require.ErrorIs(t, err, ErrReloadAbandoned)
+	case <-time.After(2 * time.Second):
+		t.Fatal("reload blocked after shutdown")
+	}
+	assert.Equal(t, finitestate.StatusStopped, runner.GetState())
+	assert.Empty(t, runner.reloadCh)
 }
 
 func TestReloadCallerContextCanceledBeforeDispatchWithSynctest(t *testing.T) {
@@ -349,12 +353,7 @@ func TestReloadCallerContextCanceledBeforeDispatchWithSynctest(t *testing.T) {
 	})
 }
 
-// TestReloadCanDispatchReturnsFalse_RunnerStopped covers the path where the
-// FSM admission gate succeeds (FSM=Running) but canDispatchReload returns
-// false because the runner has never been Started — lc.DoneCh returns the
-// always-closed sentinel. Reload's post-canDispatchReload select must fire
-// the lc.DoneCh case and surface the "runner stopped" error.
-func TestReloadCanDispatchReturnsFalse_RunnerStopped(t *testing.T) {
+func TestReloadWithoutLiveReceiver(t *testing.T) {
 	t.Parallel()
 
 	synctest.Test(t, func(t *testing.T) {
@@ -371,15 +370,13 @@ func TestReloadCanDispatchReturnsFalse_RunnerStopped(t *testing.T) {
 		require.NoError(t, err)
 		// FSM forced to Running so the admission gate succeeds. lc.Started
 		// never called, so lc.DoneCh() returns the pre-closed sentinel
-		// and canDispatchReload returns false.
+		// and there is no live event loop.
 		require.NoError(t, runner.fsm.SetState(finitestate.StatusRunning))
 
 		useUpdated = true
 		err = runner.Reload(t.Context())
-		require.ErrorIs(t, err, ErrReloadAbandoned,
-			"canDispatchReload returns false → Reload returns ErrReloadAbandoned")
-		// FSM must be back in Running after the cleanup transition; not
-		// stuck in Reloading and not pushed to Error.
+		require.ErrorIs(t, err, ErrReloadAbandoned)
+		// A failed handoff cannot change the FSM.
 		require.Equal(t, finitestate.StatusRunning, runner.GetState())
 	})
 }
@@ -438,9 +435,6 @@ func TestReloadCallerContextCanceledWhileWaitingToDispatchWithSynctest(t *testin
 		defer done()
 		require.NoError(t, runner.fsm.SetState(finitestate.StatusRunning))
 
-		blockingReq := &reloadReq{cfg: initialCfg, result: make(chan error, 1)}
-		runner.reloadCh <- blockingReq
-
 		useUpdated = true
 		ctx, cancel := context.WithCancel(t.Context())
 		reloadDone := make(chan struct{})
@@ -455,7 +449,7 @@ func TestReloadCallerContextCanceledWhileWaitingToDispatchWithSynctest(t *testin
 
 		select {
 		case <-reloadDone:
-			t.Fatal("Reload should wait while reloadCh is full")
+			t.Fatal("Reload should wait until the event loop accepts the request")
 		default:
 		}
 
@@ -469,10 +463,9 @@ func TestReloadCallerContextCanceledWhileWaitingToDispatchWithSynctest(t *testin
 		}
 
 		select {
-		case req := <-runner.reloadCh:
-			assert.Same(t, blockingReq, req)
+		case <-runner.reloadCh:
+			t.Fatal("canceled request was left queued")
 		default:
-			t.Fatal("existing buffered reload request should remain queued")
 		}
 		got, err := runner.getConfig()
 		require.NoError(t, err)
@@ -483,100 +476,91 @@ func TestReloadCallerContextCanceledWhileWaitingToDispatchWithSynctest(t *testin
 func TestReloadConfigCallbackFailureSetsError(t *testing.T) {
 	t.Parallel()
 
-	initialCfg := createReloadTestConfig(t, ":0", "/", time.Second)
-	callbackErr := assert.AnError
-	failReload := false
-	runner, err := NewRunner(WithConfigCallback(func() (*Config, error) {
-		if failReload {
-			return nil, callbackErr
-		}
-		return initialCfg, nil
-	}))
-	require.NoError(t, err)
-	require.NoError(t, runner.fsm.SetState(finitestate.StatusRunning))
+	for _, tc := range []struct {
+		name        string
+		callbackErr error
+		want        error
+	}{
+		{"error", assert.AnError, ErrConfigCallback},
+		{"nil config", nil, ErrConfigCallbackNil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			addr := fmt.Sprintf("127.0.0.1:%d", networking.GetRandomPort(t))
+			initialCfg := createReloadTestConfig(t, addr, "/", time.Second)
+			started := false
+			runner, err := NewRunner(WithConfigCallback(func() (*Config, error) {
+				if started {
+					return nil, tc.callbackErr
+				}
+				started = true
+				return initialCfg, nil
+			}))
+			require.NoError(t, err)
 
-	failReload = true
-	reloadErr := runner.Reload(t.Context())
-
-	assert.Equal(t, finitestate.StatusError, runner.GetState())
-	require.Error(t, reloadErr,
-		"T3.1 contract: configCallback failure must surface via Reload's return")
-	require.ErrorIs(t, reloadErr, callbackErr,
-		"the wrapped callback error must be retrievable via errors.Is")
-	require.ErrorIs(t, reloadErr, ErrConfigCallback,
-		"the package sentinel must also be reachable via errors.Is")
+			runDone := make(chan error, 1)
+			go func() { runDone <- runner.Run(t.Context()) }()
+			require.Eventually(t, runner.IsReady, 2*time.Second, 10*time.Millisecond)
+			reloadErr := runner.Reload(t.Context())
+			assert.Equal(t, finitestate.StatusError, runner.GetState())
+			require.ErrorIs(t, reloadErr, tc.want)
+			if tc.callbackErr != nil {
+				require.ErrorIs(t, reloadErr, tc.callbackErr)
+			}
+			runner.Stop()
+			require.NoError(t, <-runDone)
+		})
+	}
 }
 
-func TestReloadNilConfigSetsError(t *testing.T) {
-	t.Parallel()
-
-	initialCfg := createReloadTestConfig(t, ":0", "/", time.Second)
-	returnNil := false
-	runner, err := NewRunner(WithConfigCallback(func() (*Config, error) {
-		if returnNil {
-			return nil, nil
-		}
-		return initialCfg, nil
-	}))
-	require.NoError(t, err)
-	require.NoError(t, runner.fsm.SetState(finitestate.StatusRunning))
-
-	returnNil = true
-	reloadErr := runner.Reload(t.Context())
-
-	assert.Equal(t, finitestate.StatusError, runner.GetState())
-	require.Error(t, reloadErr,
-		"T3.1 contract: a nil configCallback result must surface via Reload's return")
-	require.ErrorIs(t, reloadErr, ErrConfigCallbackNil,
-		"the nil-from-callback sentinel must be reachable via errors.Is")
-}
-
-func TestDrainReloadChUnblocksPendingReloadWithSynctest(t *testing.T) {
+func TestReloadAbandonedWhileWaitingToDispatch(t *testing.T) {
 	t.Parallel()
 
 	synctest.Test(t, func(t *testing.T) {
-		initialCfg := createReloadTestConfig(t, ":0", "/", time.Second)
-		updatedCfg := createReloadTestConfig(t, ":0", "/", 2*time.Second)
-
-		useUpdated := false
-		runner, err := NewRunner(WithConfigCallback(func() (*Config, error) {
-			if useUpdated {
-				return updatedCfg, nil
-			}
-			return initialCfg, nil
-		}))
+		cfg := createReloadTestConfig(t, ":0", "/", time.Second)
+		runner, err := NewRunner(WithConfigCallback(func() (*Config, error) { return cfg, nil }))
 		require.NoError(t, err)
 
 		done := runner.lc.Started()
+		require.NoError(t, runner.fsm.SetState(finitestate.StatusRunning))
+		cfg = createReloadTestConfig(t, ":0", "/", 2*time.Second)
+		result := make(chan error, 1)
+		go func() { result <- runner.Reload(t.Context()) }()
+		synctest.Wait()
+		assert.Empty(t, result)
+		done()
+		require.ErrorIs(t, <-result, ErrReloadAbandoned)
+		assert.Empty(t, runner.reloadCh)
+	})
+}
+
+func TestReloadDrainTimeoutEndsRunWithoutReadiness(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		cfg := createReloadTestConfig(t, ":0", "/", 10*time.Millisecond)
+		runner, err := NewRunner(WithConfigCallback(func() (*Config, error) { return cfg, nil }))
+		require.NoError(t, err)
+		done := runner.lc.Started()
 		defer done()
 		require.NoError(t, runner.fsm.SetState(finitestate.StatusRunning))
+		runner.instance.Store(&serverInstance{server: &mockHttpServer{
+			shutdownFunc: func(ctx context.Context) error {
+				<-ctx.Done()
+				return ctx.Err()
+			},
+		}})
+		loopDone := make(chan error, 1)
+		go func() { loopDone <- runner.waitForEvent(t.Context()) }()
 
-		useUpdated = true
-		reloadDone := make(chan struct{})
-		go func() {
-			// drainReloadCh runs below and sets req.err = "runner stopped
-			// before reload was handled"; Reload surfaces that as a
-			// non-nil error.
-			assert.Error(t, runner.Reload(t.Context()))
-			close(reloadDone)
-		}()
-
-		synctest.Wait()
-
-		select {
-		case <-reloadDone:
-			t.Fatal("Reload should be waiting on the accepted request")
-		default:
-		}
-
-		runner.drainReloadCh()
-		synctest.Wait()
-
-		select {
-		case <-reloadDone:
-		default:
-			t.Fatal("drainReloadCh should close pending request done channels")
-		}
+		cfg = createReloadTestConfig(t, ":0", "/", time.Second)
+		err = runner.Reload(t.Context())
+		require.ErrorIs(t, err, ErrGracefulShutdownTimeout)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.NoError(t, t.Context().Err())
+		require.Nil(t, runner.instance.Load())
+		assert.False(t, runner.IsReady())
+		assert.Equal(t, finitestate.StatusError, runner.GetState())
+		require.ErrorIs(t, <-loopDone, ErrGracefulShutdownTimeout)
 	})
 }
 
@@ -712,7 +696,7 @@ func TestReload(t *testing.T) {
 
 		t.Cleanup(func() {
 			server.Stop()
-			assert.ErrorIs(t, <-done, ErrServerNotRunning)
+			assert.ErrorIs(t, <-done, ErrServerBoot)
 		})
 	})
 
