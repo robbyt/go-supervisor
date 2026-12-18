@@ -25,7 +25,7 @@ func TestPIDZero_Shutdown(t *testing.T) {
 
 			mockService.On("GetShutdownTrigger").Return(shutdownChan).Once()
 			mockService.On("String").Return("mockShutdownService")
-			mockService.On("Stop").Return().Once()
+			// Only the manager runs in this test. No service was launched.
 
 			pidZero := newTestPIDZero(t, WithContext(ctx), WithRunnables(mockService))
 			pidZero.wg.Go(pidZero.startShutdownManager)
@@ -55,6 +55,7 @@ func TestPIDZero_Shutdown(t *testing.T) {
 				t.Fatal("Shutdown blocked: circular wait between listener and startShutdownManager")
 			}
 
+			mockService.AssertNotCalled(t, "Stop")
 			mockService.AssertExpectations(t)
 		})
 	})
@@ -284,17 +285,12 @@ func TestPIDZero_Shutdown(t *testing.T) {
 
 		eventuallyClosed(t, shutdownDone, "Shutdown did not complete after abandoning Stop()")
 
+		requirePIDZeroRunDone(t, execDone, time.Second)
 		close(releaseRun)
 
 		assert.Eventually(t, func() bool {
 			return len(pidZero.errorChan) == 1
 		}, time.Second, 10*time.Millisecond)
-
-		select {
-		case err := <-execDone:
-			require.NoError(t, err)
-		default:
-		}
 
 		runnable.AssertExpectations(t)
 	})

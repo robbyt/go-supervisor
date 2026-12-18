@@ -3,6 +3,7 @@ package supervisor
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/robbyt/go-supervisor/internal/mocks"
+	"github.com/robbyt/go-supervisor/supervisor/lifecycle"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -336,16 +338,16 @@ func TestBlockUntilRunnableReady(t *testing.T) {
 	})
 }
 
-// TestBlockUntilRunnableReady_TickerRetry tests the ticker retry logic with multiple checks.
-func TestBlockUntilRunnableReady_TickerRetry(t *testing.T) {
+// TestBlockUntilRunnableReady_TimerRetry tests the timer retry logic with multiple checks.
+func TestBlockUntilRunnableReady_TimerRetry(t *testing.T) {
 	t.Parallel()
 
-	// Create mock that becomes ready after multiple ticker retries
+	// Create mock that becomes ready after multiple timer retries
 	mockRunnable := mocks.NewMockRunnableWithStateable()
 	mockRunnable.On("String").Return("delayed-ready-runnable").Maybe()
 
 	// First few calls return false, then true
-	mockRunnable.On("IsReady").Return(false).Times(4) // Initial check + 3 ticker retries
+	mockRunnable.On("IsReady").Return(false).Times(4) // Initial check + 3 timer retries
 	mockRunnable.On("IsReady").Return(true).Once()    // Finally becomes ready
 
 	sv, err := New(
@@ -355,12 +357,12 @@ func TestBlockUntilRunnableReady_TickerRetry(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	// This should succeed after several ticker retries
+	// This should succeed after several timer retries
 	var resultErr error
 	result := assert.Eventually(t, func() bool {
 		resultErr = sv.blockUntilRunnableReady(mockRunnable)
 		return resultErr == nil
-	}, 300*time.Millisecond, 1*time.Millisecond, "Should succeed after ticker retries")
+	}, 300*time.Millisecond, 1*time.Millisecond, "Should succeed after timer retries")
 
 	assert.True(t, result, "blockUntilRunnableReady should eventually succeed")
 	require.NoError(t, resultErr)
@@ -863,75 +865,142 @@ func TestPIDZero_CancelContextFromParent(t *testing.T) {
 	mockRunnable.AssertNumberOfCalls(t, "Stop", 1)
 }
 
-// TestPIDZero_Run_StartupCancelStopsLoop verifies that Run's startup loop bails
-// when p.ctx is cancelled mid-startup, instead of advancing to spawn later
-// runnables against an already-cancelled ctx.
-//
-// Regression: pre-fix, blockUntilRunnableReady returned nil on <-p.ctx.Done(),
-// so the Run loop interpreted ctx-cancellation as "ready, proceed to next
-// runnable" and kept spawning. With the fix, blockUntilRunnableReady returns
-// p.ctx.Err() and the loop honors it.
-//
-// Cannot use synctest: pidZero.Run() calls signal.Notify, which is incompatible
-// with synctest. Synchronization is via a sync.Once-guarded channel send from
-// A's IsReady callback — deterministic without timing assumptions.
+// A lifecycle-backed service blocks in Stop until its Run has started.
+type lifecycleService struct {
+	*lifecycle.StartStop
+	started atomic.Bool
+}
+
+func (s *lifecycleService) String() string { return "lifecycle" }
+
+func (s *lifecycleService) Run(ctx context.Context) error {
+	defer s.Started()()
+	s.started.Store(true)
+	<-ctx.Done()
+	return nil
+}
+
 func TestPIDZero_Run_StartupCancelStopsLoop(t *testing.T) {
 	t.Parallel()
+	for _, trigger := range []string{"parent", "shutdown", "timeout", "SIGTERM", "SIGINT"} {
+		t.Run(trigger, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			started := make(chan struct{})
+			a := mocks.NewMockRunnableWithReadiness()
+			a.On("String").Return("booting").Maybe()
+			a.On("Run", mock.Anything).Run(func(args mock.Arguments) {
+				close(started)
+				<-args.Get(0).(context.Context).Done()
+			}).Return(nil).Once()
+			a.On("IsReady").Return(false).Maybe()
+			a.On("Stop").Once()
 
-	// A: Stateable, IsReady always returns false so blockUntilRunnableReady
-	// stays in its polling loop. The first IsReady call signals reachedCh,
-	// which the test uses to know Run has entered blockUntilRunnableReady.
-	reachedCh := make(chan struct{}, 1)
-	var signalOnce sync.Once
-	a := mocks.NewMockRunnableWithStateable()
-	a.On("String").Return("a").Maybe()
-	a.On("GetState").Return("not-running").Maybe()
-	aStateChan := make(chan string)
-	a.On("GetStateChan", mock.Anything).Return(aStateChan).Maybe()
-	a.On("IsReady").Return(false).Run(func(args mock.Arguments) {
-		signalOnce.Do(func() { reachedCh <- struct{}{} })
-	})
-	a.On("Run", mock.Anything).Return(nil).Once().Run(func(args mock.Arguments) {
-		ctx := args.Get(0).(context.Context)
-		<-ctx.Done()
-	})
-	a.On("Stop").Once()
+			b := &lifecycleService{StartStop: lifecycle.New()}
+			timeout := time.Minute
+			if trigger == "timeout" {
+				timeout = 20 * time.Millisecond
+			}
+			p := newTestPIDZero(t, WithContext(ctx), WithRunnables(a, b),
+				WithStartupInitial(10*time.Second), WithStartupTimeout(timeout), WithShutdownTimeout(0))
+			done := startPIDZeroRun(t, p)
+			eventuallyClosed(t, started, "first service did not start")
+			switch trigger {
+			case "parent":
+				cancel()
+			case "shutdown":
+				go p.Shutdown()
+			case "SIGTERM":
+				p.SendSignal(syscall.SIGTERM)
+			case "SIGINT":
+				p.SendSignal(syscall.SIGINT)
+			}
 
-	// B: must NEVER have Run called. Registered .Maybe() so a regression
-	// flips bRunCalled and the assertion at the end catches it (rather
-	// than panicking inside B's goroutine via testify's missing-expectation
-	// behavior).
-	var bRunCalled atomic.Bool
-	b := mocks.NewMockRunnable()
-	b.On("String").Return("b").Maybe()
-	b.On("Run", mock.Anything).Return(nil).Maybe().Run(func(args mock.Arguments) {
-		bRunCalled.Store(true)
-	})
-	b.On("Stop").Maybe()
+			select {
+			case err := <-done:
+				if trigger == "timeout" {
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+				} else {
+					require.NoError(t, err)
+				}
+			case <-b.StopCh():
+				if !b.started.Load() {
+					b.Started()() // Release the blocked Stop on regression.
+				}
+				t.Fatal("stopped the second service during failed startup")
+			case <-time.After(time.Second):
+				t.Fatal("startup did not respond to shutdown")
+			}
+			require.False(t, b.started.Load())
+			require.Error(t, p.ctx.Err())
+			a.AssertExpectations(t)
+		})
+	}
+}
 
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+func TestShutdownBeforeRunPreventsLaunch(t *testing.T) {
+	service := &lifecycleService{StartStop: lifecycle.New()}
+	p := newTestPIDZero(t, WithRunnables(service), WithShutdownTimeout(time.Second))
+	p.Shutdown()
+	require.NoError(t, p.Run())
+	require.False(t, service.started.Load())
+	select {
+	case <-service.StopCh():
+		t.Fatal("Shutdown stopped an unlaunched service")
+	default:
+	}
+}
 
-	pidZero := newTestPIDZero(t,
-		WithContext(ctx),
-		WithRunnables(a, b),
-		WithStartupTimeout(2*time.Second),
-		WithStartupInitial(10*time.Millisecond),
-		WithShutdownTimeout(time.Second),
-	)
-
-	execDone := startPIDZeroRun(t, pidZero)
-
-	// Wait until Run is inside blockUntilRunnableReady for A, then cancel.
-	eventuallyClosed(t, reachedCh, "Run did not reach blockUntilRunnableReady for A")
-	cancel()
-
-	requirePIDZeroRunDone(t, execDone, 2*time.Second)
-
-	require.False(t, bRunCalled.Load(),
-		"B's Run must not be called after parent ctx cancelled mid-startup")
-	require.Error(t, pidZero.ctx.Err(),
-		"pidZero.ctx must be cancelled after the parent ctx is cancelled")
+func TestRunReportsCleanupErrors(t *testing.T) {
+	t.Parallel()
+	for _, trigger := range []string{"parent", "SIGTERM", "service failure"} {
+		t.Run(trigger, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			cleanup := errors.New("cleanup failed")
+			failure := errors.New("service failed")
+			drain := fmt.Errorf("drain failed: %w", context.DeadlineExceeded)
+			started := make(chan struct{})
+			services := make([]Runnable, 0, 4)
+			for _, result := range []error{cleanup, drain, context.Canceled} {
+				r := mocks.NewMockRunnable()
+				r.On("String").Return("service").Maybe()
+				r.On("Run", mock.Anything).Run(func(args mock.Arguments) {
+					<-args.Get(0).(context.Context).Done()
+				}).Return(result).Once()
+				r.On("Stop").Once()
+				services = append(services, r)
+			}
+			last := mocks.NewMockRunnable()
+			last.On("String").Return("last").Maybe()
+			last.On("Stop").Once()
+			var runErr error
+			if trigger == "service failure" {
+				runErr = failure
+			}
+			last.On("Run", mock.Anything).Run(func(mock.Arguments) { close(started) }).Return(runErr).Once()
+			p := newTestPIDZero(t, WithContext(ctx), WithRunnables(append(services, last)...))
+			done := startPIDZeroRun(t, p)
+			eventuallyClosed(t, started, "last service did not start")
+			switch trigger {
+			case "parent":
+				cancel()
+			case "SIGTERM":
+				p.SendSignal(syscall.SIGTERM)
+			}
+			select {
+			case err := <-done:
+				require.ErrorIs(t, err, cleanup)
+				require.ErrorIs(t, err, drain)
+				require.NotErrorIs(t, err, context.Canceled)
+				if runErr != nil {
+					require.ErrorIs(t, err, failure)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("Run did not return after shutdown")
+			}
+		})
+	}
 }
 
 // TestPIDZero_Run_PreCancelledCtxStopsAtFirst verifies the top-of-iteration
@@ -983,76 +1052,6 @@ func TestPIDZero_Run_PreCancelledCtxStopsAtFirst(t *testing.T) {
 		"B's Run must not be called when parent ctx is pre-cancelled (iter > 0)")
 	require.False(t, cRunCalled.Load(),
 		"C's Run must not be called when parent ctx is pre-cancelled (iter > 0)")
-}
-
-// slowBootRunnable wraps MockRunnableWithStateable so the test can gate
-// IsReady() on a channel rather than testify's count-based mock returns.
-// This holds the supervisor's startup loop in blockUntilRunnableReady until
-// the gate is closed, giving the test a deterministic window to inject a
-// signal mid-boot.
-type slowBootRunnable struct {
-	*mocks.MockRunnableWithStateable
-	ready chan struct{}
-}
-
-func (s *slowBootRunnable) IsReady() bool {
-	select {
-	case <-s.ready:
-		return true
-	default:
-		return false
-	}
-}
-
-// TestPIDZero_Run_SIGTERMDuringBoot covers Codex stability gap #8: SIGTERM
-// arriving during the startup loop, before all Stateable runnables have
-// transitioned to Running. signal.Notify's buffered channel queues the
-// signal; the startup loop doesn't drain it (only reap does). Once boot
-// completes the queued SIGTERM is processed and Shutdown runs cleanly.
-//
-// Cannot use synctest: this calls pidZero.Run(), which uses signal.Notify.
-func TestPIDZero_Run_SIGTERMDuringBoot(t *testing.T) {
-	t.Parallel()
-
-	runStarted := make(chan struct{})
-	ready := make(chan struct{})
-
-	base := mocks.NewMockRunnableWithStateable()
-	base.On("String").Return("slowBootRunnable").Maybe()
-	base.On("Run", mock.Anything).Return(nil).Once().Run(func(args mock.Arguments) {
-		ctx := args.Get(0).(context.Context)
-		close(runStarted)
-		<-ctx.Done()
-	})
-	base.On("GetState").Return("Booting").Maybe()
-	base.On("GetStateChan", mock.Anything).Return(make(chan string)).Maybe()
-	base.On("Stop").Once()
-
-	runnable := &slowBootRunnable{MockRunnableWithStateable: base, ready: ready}
-
-	pidZero := newTestPIDZero(t,
-		WithRunnables(runnable),
-		WithStartupTimeout(2*time.Second),
-		WithShutdownTimeout(time.Second),
-	)
-
-	execDone := startPIDZeroRun(t, pidZero)
-	eventuallyClosed(t, runStarted, "Run did not start in time")
-
-	// Inject SIGTERM while Run is still in its startup phase —
-	// blockUntilRunnableReady is either in its initial time.Sleep
-	// (p.startupInitial, default 50ms) or polling IsReady() afterwards.
-	// Either way reap hasn't started, so the signal queues in p.signalChan
-	// and nothing drains it yet.
-	pidZero.SendSignal(syscall.SIGTERM)
-
-	// Release the startup gate so blockUntilRunnableReady returns and Run's
-	// startup loop falls through into reap, which drains the buffered
-	// SIGTERM and triggers Shutdown.
-	close(ready)
-
-	requirePIDZeroRunDone(t, execDone, 3*time.Second)
-	base.AssertExpectations(t)
 }
 
 // TestPIDZero_Reap_UnhandledSignal tests the default case in signal handling.
@@ -1201,7 +1200,7 @@ func TestPIDZero_Shutdown_NoTimeout(t *testing.T) {
 	mockRunnable.On("String").Return("noTimeoutRunnable").Maybe()
 	mockRunnable.On("Run", mock.Anything).Return(nil).Once()
 	mockRunnable.On("Stop").Once().After(50 * time.Millisecond) // Small delay to test wait
-	mockRunnable.On("IsReady").Return(true)
+	mockRunnable.On("IsReady").Return(true).Maybe()
 
 	// Setup for Stateable interface
 	stateChan := make(chan string)
