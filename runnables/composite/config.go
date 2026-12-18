@@ -93,7 +93,8 @@ func NewConfigFromRunnables[T runnable](
 	return NewConfig(name, entries)
 }
 
-// Equal compares two configs for equality
+// Equal compares the configuration name, ordered runnable display names and
+// per-entry configuration. Reload tracks the launched instances separately.
 func (c *Config[T]) Equal(other *Config[T]) bool {
 	if c.Name != other.Name {
 		return false

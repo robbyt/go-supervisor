@@ -722,64 +722,40 @@ func TestCompositeRunner_StopCancelsChildContexts(t *testing.T) {
 }
 
 func TestCompositeRunner_StopDuringReload(t *testing.T) {
-	t.Parallel()
-
-	mock1 := mocks.NewMockRunnable()
-	mock1.On("String").Return("r1")
-	mock1.On("Run", mock.Anything).Run(func(args mock.Arguments) {
-		<-args.Get(0).(context.Context).Done()
-	}).Return(nil)
-	mock1.On("Stop").Maybe()
-	mock1.On("Reload", mock.Anything).Return(nil).Maybe().After(50 * time.Millisecond)
-
-	entries := []RunnableEntry[*mocks.Runnable]{
-		{Runnable: mock1},
-	}
-
-	configCallback := func() (*Config[*mocks.Runnable], error) {
-		return NewConfig("test", entries)
-	}
-
-	runner, err := NewRunner(configCallback)
-	require.NoError(t, err)
-
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- runner.Run(t.Context())
-	}()
-
-	require.Eventually(t, func() bool {
-		return runner.IsReady()
-	}, 1*time.Second, 5*time.Millisecond)
-
-	// Start reload in background. The mock's Reload .After(50ms) keeps the
-	// FSM in Reloading long enough for the test to observe it. handleReload
-	// still completes before Run exits in response to Stop, so the Reload
-	// itself returns nil (req.err never gets set to the drained-on-shutdown
-	// sentinel).
-	go func() { assert.NoError(t, runner.Reload(t.Context())) }()
-	require.Eventually(t, func() bool {
-		return runner.GetState() == finitestate.StatusReloading
-	}, 1*time.Second, 1*time.Millisecond)
-
-	// Stop while reload is in progress — must not deadlock
-	stopReturned := atomic.Bool{}
-	go func() {
-		runner.Stop()
-		stopReturned.Store(true)
-	}()
-
-	require.Eventually(t, func() bool {
-		return stopReturned.Load()
-	}, 5*time.Second, 10*time.Millisecond, "Stop must not deadlock when called during reload")
-
-	// Run should also return
-	select {
-	case err := <-errCh:
+	synctest.Test(t, func(t *testing.T) {
+		reloading, release := make(chan struct{}), make(chan struct{})
+		service := mocks.NewMockRunnable()
+		service.On("String").Return("worker")
+		service.On("Run", mock.Anything).Run(func(args mock.Arguments) {
+			<-args.Get(0).(context.Context).Done()
+		}).Return(nil).Once()
+		service.On("Stop").Once()
+		service.On("Reload", mock.Anything).Run(func(mock.Arguments) {
+			close(reloading)
+			<-release
+		}).Return(nil).Once()
+		runner, err := NewRunner(func() (*Config[*mocks.Runnable], error) {
+			return NewConfigFromRunnables("test", []*mocks.Runnable{service}, nil)
+		})
 		require.NoError(t, err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("Run did not return after Stop during reload")
-	}
+		runResult, reloadResult := make(chan error, 1), make(chan error, 1)
+		go func() { runResult <- runner.Run(t.Context()) }()
+		synctest.Wait()
+		require.True(t, runner.IsReady())
+		go func() { reloadResult <- runner.Reload(t.Context()) }()
+		<-reloading
+		require.Equal(t, finitestate.StatusReloading, runner.GetState())
+
+		go runner.Stop()
+		synctest.Wait()
+		require.Empty(t, runResult)
+		require.Empty(t, reloadResult)
+		close(release)
+		require.NoError(t, <-reloadResult)
+		require.NoError(t, <-runResult)
+		require.Equal(t, finitestate.StatusStopped, runner.GetState())
+		service.AssertExpectations(t)
+	})
 }
 
 func TestCompositeRunner_ErrorPathStopsSiblings(t *testing.T) {
@@ -876,7 +852,7 @@ func TestCompositeRunner_MultipleChildFailures(t *testing.T) {
 		runner, err := NewRunner(configCallback)
 		require.NoError(t, err)
 
-		assert.Equal(t, 1, cap(runner.serverErrors), "initial capacity should be 1")
+		assert.Zero(t, cap(runner.serverErrors), "child errors must go to the live event loop")
 
 		runErr := make(chan error, 1)
 		go func() {
@@ -889,8 +865,7 @@ func TestCompositeRunner_MultipleChildFailures(t *testing.T) {
 			<-started
 		}
 
-		assert.Equal(t, 1, cap(runner.serverErrors),
-			"capacity stays at 1 across boot under per-generation lifecycle")
+		assert.Zero(t, cap(runner.serverErrors), "child errors remain unbuffered after boot")
 
 		// Advance virtual clock past 20ms sleep in callbacks so children return errors
 		time.Sleep(30 * time.Millisecond)
