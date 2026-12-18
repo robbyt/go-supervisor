@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/robbyt/go-supervisor/internal/finitestate"
@@ -636,6 +637,38 @@ func TestRunnerConcurrency(t *testing.T) {
 		case <-timeoutCtx.Done():
 			t.Fatal("Runner did not stop within timeout")
 		}
+	})
+}
+
+func TestRestartWithStopSuffixInServerID(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		factory := func(ctx context.Context, _ string, _ *httpserver.Config, _ slog.Handler) (httpServerRunner, error) {
+			return createMockServer(ctx), nil
+		}
+		r, err := NewRunner(WithRunnerFactory(factory))
+		require.NoError(t, err)
+		require.NoError(t, r.fsm.Transition(finitestate.StatusBooting))
+		require.NoError(t, r.fsm.Transition(finitestate.StatusRunning))
+		require.NoError(t, r.processConfigUpdate(t.Context(), map[string]*httpserver.Config{
+			"web": createTestHTTPConfig(t, ":8001"),
+		}))
+		old := r.currentEntries.get("web").runner.(*mocks.MockRunnableWithStateable)
+		desired := map[string]*httpserver.Config{
+			"web":      createTestHTTPConfig(t, ":8002"),
+			"web:stop": createTestHTTPConfig(t, ":8003"),
+		}
+		require.NoError(t, r.processConfigUpdate(t.Context(), desired))
+		old.AssertNumberOfCalls(t, "Stop", 1)
+		require.Equal(t, 2, r.GetServerCount())
+		for id, cfg := range desired {
+			entry := r.currentEntries.get(id)
+			require.NotNil(t, entry)
+			require.Same(t, cfg, entry.config)
+			require.NotNil(t, entry.runner)
+			require.NotSame(t, old, entry.runner)
+		}
+		require.NoError(t, r.shutdown(t.Context()))
+		old.AssertNumberOfCalls(t, "Stop", 1)
 	})
 }
 

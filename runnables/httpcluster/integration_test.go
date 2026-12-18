@@ -253,7 +253,8 @@ func TestIntegration_StateReporting(t *testing.T) {
 	}()
 
 	// Start runner
-	runCtx, runCancel := context.WithCancel(context.Background())
+	runCtx, runCancel := context.WithCancel(t.Context())
+	defer runCancel()
 	runErr := make(chan error, 1)
 	go func() {
 		runErr <- runner.Run(runCtx)
@@ -285,15 +286,16 @@ func TestIntegration_StateReporting(t *testing.T) {
 	}
 
 	select {
-	case runner.configSiphon <- configs:
+	case runner.GetConfigSiphon() <- configs:
 		// Sent successfully
 	case <-time.After(100 * time.Millisecond):
 		t.Fatal("Should be able to send config")
 	}
 
-	// Wait for reload to complete
+	// A channel send only hands off the request. The initial Running
+	// state can still be visible until the cluster commits the server.
 	require.Eventually(t, func() bool {
-		return runner.IsReady()
+		return runner.GetServerCount() == 1 && runner.IsReady()
 	}, time.Second, 10*time.Millisecond, "Runner should be back to running after reload")
 
 	// Stop runner
