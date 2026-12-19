@@ -102,6 +102,57 @@ func TestStaleRetry(t *testing.T) {
 	})
 }
 
+func TestTimedOutRemovalDoesNotRestart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := New(0, time.Second)
+		g.Restart = &Policy{Initial: time.Second}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- g.Run(ctx) }()
+		<-g.Ready()
+
+		drain, release := context.WithCancel(t.Context())
+		defer release()
+		starts := 0
+		desired := map[string]Spec{"web": {New: func() supervisor.Runnable {
+			starts++
+			if starts == 1 {
+				return task(func(ctx context.Context) error {
+					<-ctx.Done()
+					<-drain.Done()
+					return errors.New("late teardown failure")
+				})
+			}
+			return task(func(ctx context.Context) error { <-ctx.Done(); return nil })
+		}}}
+		if err := g.Apply(ctx, desired); err != nil {
+			t.Fatal(err)
+		}
+		if err := g.Apply(ctx, nil); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("removal: %v", err)
+		}
+		// The canceled instance cannot satisfy even a same-revision request.
+		if err := g.Apply(ctx, desired); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("reapply during teardown: %v", err)
+		}
+		release()
+		synctest.Wait()
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if starts != 1 || len(g.Services()) != 0 {
+			t.Fatalf("after teardown: %d starts, %d live", starts, len(g.Services()))
+		}
+		if err := g.Apply(ctx, desired); err != nil || starts != 2 {
+			t.Fatalf("explicit restart: %d starts, error %v", starts, err)
+		}
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
 func TestShutdownDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := New(0, time.Second)

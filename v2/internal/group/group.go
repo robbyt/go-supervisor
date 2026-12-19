@@ -112,7 +112,8 @@ loop:
 			}
 			delete(g.live, c.id)
 			g.publish()
-			if c.err == nil {
+			// A teardown error after a timed-out removal is not a crash.
+			if c.stopping || c.err == nil {
 				g.forget(c.id)
 				continue
 			}
@@ -211,9 +212,11 @@ func (g *Group) start(ctx context.Context, id string, spec Spec) error {
 			c.err = nil
 		}
 		close(c.done)
+		// A canceled child can outlive stop's deadline. The group still
+		// needs its exit to retire that instance from the live snapshot.
 		select {
 		case g.exits <- c:
-		case <-run.Done():
+		case <-g.done:
 		}
 	}()
 	gate, ok := r.(supervisor.Ready)
