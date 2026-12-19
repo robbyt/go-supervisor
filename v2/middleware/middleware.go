@@ -3,7 +3,9 @@
 package middleware
 
 import (
+	"bufio"
 	"log/slog"
+	"net"
 	"net/http"
 	"time"
 )
@@ -59,8 +61,9 @@ func Security(next http.Handler) http.Handler {
 
 type response struct {
 	http.ResponseWriter
-	status int
-	size   int
+	status   int
+	size     int
+	hijacked bool
 }
 
 func (w *response) Unwrap() http.ResponseWriter { return w.ResponseWriter }
@@ -92,13 +95,50 @@ func (w *response) FlushError() error {
 	return err
 }
 
+// Handlers may test for these interfaces directly. Expose only the ones
+// implemented by the wrapped writer, even when Log and Recover are nested.
+func (w *response) writer() http.ResponseWriter {
+	_, flush := w.ResponseWriter.(http.Flusher)
+	_, hijack := w.ResponseWriter.(http.Hijacker)
+	switch {
+	case flush && hijack:
+		return optionalWriter{w}
+	case flush:
+		return struct {
+			*response
+			http.Flusher
+		}{w, optionalWriter{w}}
+	case hijack:
+		return struct {
+			*response
+			http.Hijacker
+		}{w, optionalWriter{w}}
+	default:
+		return w
+	}
+}
+
+type optionalWriter struct{ *response }
+
+func (w optionalWriter) Flush() {
+	w.FlushError() //nolint:errcheck // http.Flusher has no error return.
+}
+
+func (w optionalWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	if err == nil {
+		w.hijacked = true
+	}
+	return conn, rw, err
+}
+
 // Log records response status, byte count and latency.
 func Log(logger *slog.Logger, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		rw := &response{ResponseWriter: w}
-		next.ServeHTTP(rw, r)
-		if rw.status == 0 {
+		next.ServeHTTP(rw.writer(), r)
+		if rw.status == 0 && !rw.hijacked {
 			rw.status = http.StatusOK
 		}
 		logger.InfoContext(r.Context(), "request", "method", r.Method, "path", r.URL.Path, "status", rw.status, "bytes", rw.size, "duration", time.Since(start))
@@ -116,12 +156,12 @@ func Recover(logger *slog.Logger, next http.Handler) http.Handler {
 					panic(v)
 				}
 				logger.ErrorContext(r.Context(), "handler panic", "error", v)
-				if rw.status != 0 {
+				if rw.status != 0 || rw.hijacked {
 					panic(http.ErrAbortHandler)
 				}
 				http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 			}
 		}()
-		next.ServeHTTP(rw, r)
+		next.ServeHTTP(rw.writer(), r)
 	})
 }
