@@ -1,106 +1,61 @@
+// Run with go run ./examples/composite. The program applies two revisions,
+// observes the lifecycle and exits.
 package main
 
 import (
 	"context"
-	"log/slog"
-	"math/rand"
-	"os"
-	"strings"
+	"errors"
+	"log"
 	"time"
 
 	"github.com/robbyt/go-supervisor/runnables/composite"
 	"github.com/robbyt/go-supervisor/supervisor"
 )
 
-func randInterval() time.Duration {
-	return time.Duration(rand.Intn(20)+1) * time.Second
+type worker string
+
+func (w worker) Run(ctx context.Context) error {
+	log.Println("started", w)
+	<-ctx.Done()
+	log.Println("stopped", w)
+	return nil
+}
+
+func run(ctx context.Context) error {
+	g := composite.New(composite.Config{})
+	updates := make(chan supervisor.State, 1)
+	watchDone := make(chan error, 1)
+	go func() {
+		watchDone <- g.Watch(ctx, updates)
+		close(updates)
+	}()
+	done := make(chan error, 1)
+	work, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() { done <- g.Run(work) }()
+	select {
+	case <-g.Ready():
+	case err := <-done:
+		return err
+	}
+	var err error
+	for _, revision := range []string{"one", "two"} {
+		member := composite.Member{Revision: revision, New: func() supervisor.Runnable { return worker(revision) }}
+		if err = g.Apply(ctx, map[string]composite.Member{"job": member}); err != nil {
+			break
+		}
+	}
+	cancel()
+	for state := range updates {
+		log.Println("group", state)
+	}
+	return errors.Join(err, <-done, <-watchDone)
 }
 
 func main() {
-	// Configure the logger
-	handler := slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
-		Level: slog.LevelDebug,
-	})
-	logger := slog.New(handler)
-	slog.SetDefault(logger)
-
-	// Create base context with cancellation
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-
-	// Create workers with initial configuration
-	worker1, err := NewWorker(WorkerConfig{
-		Interval: 5 * time.Second,
-		JobName:  "periodic-task-1",
-	}, logger)
-	if err != nil {
-		logger.Error("Failed to create worker 1", "error", err)
-		os.Exit(1)
-	}
-
-	worker2, err := NewWorker(WorkerConfig{
-		Interval: 10 * time.Second,
-		JobName:  "periodic-task-2",
-	}, logger)
-	if err != nil {
-		logger.Error("Failed to create worker 2", "error", err)
-		os.Exit(1)
-	}
-
-	// Config callback that randomizes intervals on reload
-	configCallback := func() (*composite.Config[*Worker], error) {
-		// Create entries array with our workers
-		newEntries := make([]composite.RunnableEntry[*Worker], 2)
-
-		// Update worker1 config with random interval
-		newEntries[0] = composite.RunnableEntry[*Worker]{
-			Runnable: worker1,
-			Config: WorkerConfig{
-				Interval: randInterval(),
-				JobName:  worker1.config.JobName,
-			},
-		}
-
-		// Update worker2 config with random interval
-		newEntries[1] = composite.RunnableEntry[*Worker]{
-			Runnable: worker2,
-			Config: WorkerConfig{
-				Interval: randInterval(),
-				JobName:  worker2.config.JobName,
-			},
-		}
-
-		logger.Debug("Generated new config for workers")
-		return composite.NewConfig("worker-composite", newEntries)
-	}
-
-	// Create composite runner
-	runner, err := composite.NewRunner(
-		configCallback,
-	)
-	if err != nil {
-		logger.Error("Failed to create composite runner", "error", err)
-		os.Exit(1)
-	}
-
-	// Create supervisor and add the composite runner
-	sv, err := supervisor.New(
-		supervisor.WithContext(ctx),
-		supervisor.WithRunnables(runner),
-	)
-	if err != nil {
-		logger.Error("Failed to create supervisor", "error", err)
-		os.Exit(1)
-	}
-
-	// Start the supervisor - this will block until shutdown
-	logger.Info("Starting supervisor with composite runner")
-	logger.Info("Send this process a HUP signal to reload the configuration")
-	logger.Info("Press Ctrl+C to quit")
-	logger.Info(strings.Repeat("-", 79))
-
-	if err := sv.Run(); err != nil {
-		logger.Error("Supervisor failed", "error", err)
-		os.Exit(1)
+	if err := run(ctx); err != nil {
+		log.Fatal(err)
 	}
 }
