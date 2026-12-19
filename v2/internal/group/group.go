@@ -62,7 +62,7 @@ func (g *Group) Apply(ctx context.Context, desired map[string]Spec) error {
 	select {
 	case <-g.ready:
 	default:
-		return errors.New("group has not started")
+		return supervisor.ErrNotRunning
 	}
 	req := update{desired: desired, result: make(chan error, 1)}
 	select {
@@ -71,7 +71,7 @@ func (g *Group) Apply(ctx context.Context, desired map[string]Spec) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-g.done:
-		return errors.New("group stopped")
+		return supervisor.ErrNotRunning
 	}
 }
 

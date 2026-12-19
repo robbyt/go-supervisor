@@ -29,12 +29,13 @@ type Config struct {
 
 // Supervisor is single-use. Register services before calling Run.
 type Supervisor struct {
-	monitor  Monitor
-	cfg      Config
-	mu       sync.Mutex
-	services []registration
-	started  bool
-	ready    chan struct{}
+	cancelReload context.CancelFunc
+	monitor      Monitor
+	cfg          Config
+	mu           sync.Mutex
+	services     []registration
+	started      bool
+	ready        chan struct{}
 }
 
 func New(cfg Config) *Supervisor {
@@ -174,6 +175,12 @@ func deadline(d time.Duration) <-chan time.Time {
 
 func (s *Supervisor) stop(children []*child) error {
 	s.monitor.Set(Stopping)
+	s.mu.Lock()
+	cancel := s.cancelReload
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	timeout := deadline(s.cfg.ShutdownTimeout)
 	var errs []error
 	for i := len(children) - 1; i >= 0; i-- {
