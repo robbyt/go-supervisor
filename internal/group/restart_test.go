@@ -8,7 +8,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/robbyt/go-supervisor/v2/supervisor"
+	"github.com/robbyt/go-supervisor/supervisor"
 )
 
 type task func(context.Context) error

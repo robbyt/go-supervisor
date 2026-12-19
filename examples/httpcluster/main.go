@@ -9,9 +9,9 @@ import (
 	"os"
 	"os/signal"
 
-	"github.com/robbyt/go-supervisor/v2/runnables/httpcluster"
-	"github.com/robbyt/go-supervisor/v2/runnables/httpserver"
-	"github.com/robbyt/go-supervisor/v2/supervisor"
+	"github.com/robbyt/go-supervisor/runnables/httpcluster"
+	"github.com/robbyt/go-supervisor/runnables/httpserver"
+	"github.com/robbyt/go-supervisor/supervisor"
 )
 
 type configure struct{ cluster *httpcluster.Runner }

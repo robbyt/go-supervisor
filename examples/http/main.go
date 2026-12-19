@@ -12,9 +12,9 @@ import (
 	"os"
 	"time"
 
-	"github.com/robbyt/go-supervisor/v2/middleware"
-	"github.com/robbyt/go-supervisor/v2/runnables/httpserver"
-	"github.com/robbyt/go-supervisor/v2/supervisor"
+	"github.com/robbyt/go-supervisor/middleware"
+	"github.com/robbyt/go-supervisor/runnables/httpserver"
+	"github.com/robbyt/go-supervisor/supervisor"
 )
 
 func load(ctx context.Context) (httpserver.Config, error) {

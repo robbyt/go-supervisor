@@ -11,7 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/robbyt/go-supervisor/v2/supervisor"
+	"github.com/robbyt/go-supervisor/supervisor"
 )
 
 // Config is a value snapshot. Handler must be safe for concurrent requests.

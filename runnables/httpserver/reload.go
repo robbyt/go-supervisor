@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/robbyt/go-supervisor/v2/supervisor"
+	"github.com/robbyt/go-supervisor/supervisor"
 )
 
 // Loader runs on startup and each reload. It must honor cancellation.

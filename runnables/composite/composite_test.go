@@ -5,7 +5,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/robbyt/go-supervisor/v2/supervisor"
+	"github.com/robbyt/go-supervisor/supervisor"
 )
 
 type job func(context.Context) error

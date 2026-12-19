@@ -7,10 +7,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/robbyt/go-supervisor/v2/runnables/composite"
-	"github.com/robbyt/go-supervisor/v2/runnables/httpcluster"
-	"github.com/robbyt/go-supervisor/v2/runnables/httpserver"
-	"github.com/robbyt/go-supervisor/v2/supervisor"
+	"github.com/robbyt/go-supervisor/runnables/composite"
+	"github.com/robbyt/go-supervisor/runnables/httpcluster"
+	"github.com/robbyt/go-supervisor/runnables/httpserver"
+	"github.com/robbyt/go-supervisor/supervisor"
 )
 
 type observed interface {

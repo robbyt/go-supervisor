@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/robbyt/go-supervisor/v2/internal/group"
-	"github.com/robbyt/go-supervisor/v2/runnables/httpserver"
-	"github.com/robbyt/go-supervisor/v2/supervisor"
+	"github.com/robbyt/go-supervisor/internal/group"
+	"github.com/robbyt/go-supervisor/runnables/httpserver"
+	"github.com/robbyt/go-supervisor/supervisor"
 )
 
 // RestartPolicy applies independently to each server. Defaults are five

@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/robbyt/go-supervisor/v2/supervisor"
+	"github.com/robbyt/go-supervisor/supervisor"
 )
 
 type waiting struct{ entered, ready chan struct{} }

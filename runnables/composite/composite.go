@@ -7,8 +7,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/robbyt/go-supervisor/v2/internal/group"
-	"github.com/robbyt/go-supervisor/v2/supervisor"
+	"github.com/robbyt/go-supervisor/internal/group"
+	"github.com/robbyt/go-supervisor/supervisor"
 )
 
 // Member describes a service at a particular revision. New must return a

@@ -1,49 +1,74 @@
-# go-supervisor v2
+# go-supervisor
 
-[![Go Reference](https://pkg.go.dev/badge/github.com/robbyt/go-supervisor/v2/supervisor.svg)](https://pkg.go.dev/github.com/robbyt/go-supervisor/v2/supervisor)
+[![Go Reference](https://pkg.go.dev/badge/github.com/robbyt/go-supervisor/supervisor.svg)](https://pkg.go.dev/github.com/robbyt/go-supervisor/supervisor)
 [![Coverage](https://sonarcloud.io/api/project_badges/measure?project=robbyt_go-supervisor&metric=coverage)](https://sonarcloud.io/summary/new_code?id=robbyt_go-supervisor)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 
-Run a group of Go services, start dependents in order and collect errors through shutdown. Requires Go 1.26.5 or later and uses the standard library. For the breaking changes, see [Migrating to v2](MIGRATION.md).
+Run workers and HTTP servers together. Start dependencies in order, shut them down in reverse, and collect errors from every service that finishes within the shutdown deadline. Requires Go 1.26.5 or later and uses only the standard library.
 
-## Start a service
+**Upgrading from v0?** The module path stays `github.com/robbyt/go-supervisor`, but the API has changed. See the [migration guide](MIGRATION.md) for the changes and how to try a local checkout.
 
-A service implements `Run(context.Context) error`. Cancellation requests shutdown. Finish cleanup before returning. The supervisor waits for the return value and includes cleanup failures in its own result.
+## Quickstart
+
+A service needs one method, `Run(context.Context) error`. Register it by name with `Add`, then call `Run` on the supervisor. When the context is canceled, each service finishes its cleanup and returns.
+
+From the repository root, run the [worker example](examples/quickstart/main.go). It prints `working` once a second. Press Ctrl+C to stop it.
+
+```sh
+go run ./examples/quickstart
+```
 
 ```go
 package main
 
 import (
-    "context"
-    "log"
-    "net/http"
-    "os"
-    "os/signal"
+	"context"
+	"log"
+	"os"
+	"os/signal"
+	"time"
 
-    "github.com/robbyt/go-supervisor/v2/runnables/httpserver"
-    "github.com/robbyt/go-supervisor/v2/supervisor"
+	"github.com/robbyt/go-supervisor/supervisor"
 )
 
-func main() {
-    ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-    defer stop()
+type worker struct{}
 
-    mux := http.NewServeMux()
-    mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
-        w.WriteHeader(http.StatusNoContent)
-    })
-    api := httpserver.New(httpserver.Config{Addr: "127.0.0.1:8080", Handler: mux})
-    app := supervisor.New(supervisor.Config{})
-    if err := app.Add("api", api); err != nil {
-        log.Fatal(err)
-    }
-    if err := app.Run(ctx); err != nil {
-        log.Fatal(err)
-    }
+func (worker) Run(ctx context.Context) error {
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-tick.C:
+			log.Print("working")
+		}
+	}
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
+
+	app := supervisor.New(supervisor.Config{ShutdownTimeout: 10 * time.Second})
+	if err := app.Add("worker", worker{}); err != nil {
+		log.Fatal(err)
+	}
+	if err := app.Run(ctx); err != nil {
+		log.Fatal(err)
+	}
 }
 ```
 
-Run [a worker](examples/quickstart/main.go) with `go run ./examples/quickstart`. The [Unix HTTP example](examples/http/main.go) uses `app.RunWithSignals(ctx)` at the process boundary to handle SIGINT, SIGTERM and SIGHUP. Nested supervisors use `Run(ctx)`.
+## Try the examples
+
+| Run from the repository root | What to try |
+| --- | --- |
+| [`go run ./examples/http`](examples/http/main.go) | On Unix, run `curl http://127.0.0.1:8080/` in another terminal. Send `kill -HUP <pid>` to the printed PID and repeat the request to see a new load time. |
+| [`go run ./examples/httpcluster`](examples/httpcluster/main.go) | Request both printed URLs. One returns `public`, the other `admin`. The OS assigns their ports. |
+| [`go run ./examples/composite`](examples/composite/main.go) | Watch `Apply` replace a worker as its revision changes. The program prints lifecycle updates and exits. |
+
+The Unix HTTP example calls `app.RunWithSignals(ctx)` to handle SIGINT, SIGTERM and SIGHUP. Use `Run(ctx)` for nested supervisors and when your application handles signals itself.
 
 ## Lifecycle
 
@@ -57,22 +82,26 @@ Run [a worker](examples/quickstart/main.go) with `go run ./examples/quickstart`.
 
 `Ready()` signals initial startup once. `Status()` reports current state, readiness and the latest operational error. `States()` returns a fresh map of stateful children keyed by registration name. Each entry is an independent read.
 
-Use `Watch(ctx, out)` to observe a runner. You choose the channel capacity. Watch sends the initial phase first, then coalesces changes for slow readers. It returns after sending a terminal phase or when cancelled. A slow reader cannot stall lifecycle changes. Only the caller closes the channel after all writers return. Check Status for reload errors that do not change the phase.
+Use `Watch(ctx, out)` to observe a runner. The caller chooses the channel capacity and closes the channel after all writers return. Watch sends the initial phase first, then coalesces changes for slow readers. It returns after sending a terminal phase or when canceled. Check `Status().LastError` for reload errors that do not change the phase.
+
+To observe the quickstart, add this before `app.Run(ctx)`. Cancel the observation context if you stop reading early.
 
 ```go
 updates := make(chan supervisor.State, 1)
 go func() {
-    defer close(updates)
-    if err := api.Watch(ctx, updates); err != nil && ctx.Err() == nil {
-        log.Print(err)
-    }
+	defer close(updates)
+	if err := app.Watch(ctx, updates); err != nil && ctx.Err() == nil {
+		log.Print(err)
+	}
 }()
-for phase := range updates {
-    log.Print(phase)
-}
+go func() {
+	for phase := range updates {
+		log.Print(phase)
+	}
+}()
 ```
 
-Run the service concurrently and cancel the observation context if you stop reading early. See the [complete observation example](examples/composite/main.go).
+The [composite example](examples/composite/main.go) uses a separate observation context so it can wait for the final state after canceling the group.
 
 ## Changes at runtime
 
@@ -89,6 +118,19 @@ Use `Apply(ctx, desired)` when you already have the new configuration. Cancellat
 | [middleware](middleware) | Optional request and response headers, logging, panic recovery and security headers |
 
 ### HTTP servers
+
+To run an HTTP server alongside the worker, import `net/http` and `github.com/robbyt/go-supervisor/runnables/httpserver`. Register the server before `app.Run(ctx)`.
+
+```go
+mux := http.NewServeMux()
+mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
+	w.WriteHeader(http.StatusNoContent)
+})
+api := httpserver.New(httpserver.Config{Addr: "127.0.0.1:8080", Handler: mux})
+if err := app.Add("api", api); err != nil {
+	log.Fatal(err)
+}
+```
 
 `httpserver.New(cfg)` accepts explicit updates. `httpserver.NewDynamic(load)` also calls the loader on startup and Reload. The loader must honor its context. Use `127.0.0.1:0` for an assigned port and read `ListenAddr()` after readiness. Request contexts inherit the run context. Add values in middleware.
 

@@ -1,4 +1,4 @@
-module github.com/robbyt/go-supervisor/v2
+module github.com/robbyt/go-supervisor
 
 go 1.26.5
 

@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/robbyt/go-supervisor/v2/runnables/httpserver"
+	"github.com/robbyt/go-supervisor/runnables/httpserver"
 )
 
 func TestApply(t *testing.T) {

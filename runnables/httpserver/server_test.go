@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/robbyt/go-supervisor/v2/supervisor"
+	"github.com/robbyt/go-supervisor/supervisor"
 )
 
 func config(body string) Config {

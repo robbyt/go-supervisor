@@ -1,8 +1,28 @@
-# Migrating from v1
+# Migrating from v0
 
-Change the module prefix to `github.com/robbyt/go-supervisor/v2`. The supervisor package is `github.com/robbyt/go-supervisor/v2/supervisor`. This is a breaking release. Keep consumers on their existing v1 version until their lifecycle tests pass.
+The redesign keeps the module path `github.com/robbyt/go-supervisor`. Keep importing `github.com/robbyt/go-supervisor/supervisor` and the runners under `github.com/robbyt/go-supervisor/runnables`. HTTP middleware moves to `github.com/robbyt/go-supervisor/middleware`.
 
-| v1 | v2 |
+The API changes are breaking. Keep your current v0 dependency pinned while you adapt your services. To try the redesign from a local checkout, run these commands in a consumer that already depends on go-supervisor. Substitute the absolute path to the checkout.
+
+```sh
+go mod edit -replace=github.com/robbyt/go-supervisor=/path/to/go-supervisor
+go test ./...
+go mod edit -dropreplace=github.com/robbyt/go-supervisor
+```
+
+## Register and run a service
+
+In v0, the constructor took options and the supervisor owned signal handling. With the new API, the caller supplies a context and gives each service a name. The [quickstart](examples/quickstart/main.go) shows the complete program.
+
+```go
+app := supervisor.New(supervisor.Config{})
+if err := app.Add("worker", worker{}); err != nil {
+	return err
+}
+return app.Run(ctx)
+```
+
+| v0 API | Replacement |
 | --- | --- |
 | `PIDZero`, `New(WithRunnables(...), ...)` | `app := supervisor.New(supervisor.Config{})` then check each `app.Add("name", service)` |
 | `WithContext(ctx)`, `Run()`, `Shutdown()` | Pass a cancellable context to `Run(ctx)`. Cancel it and wait for Run |

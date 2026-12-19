@@ -8,8 +8,8 @@ import (
 	"log"
 	"time"
 
-	"github.com/robbyt/go-supervisor/v2/runnables/composite"
-	"github.com/robbyt/go-supervisor/v2/supervisor"
+	"github.com/robbyt/go-supervisor/runnables/composite"
+	"github.com/robbyt/go-supervisor/supervisor"
 )
 
 type worker string

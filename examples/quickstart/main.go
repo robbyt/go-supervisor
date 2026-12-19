@@ -8,7 +8,7 @@ import (
 	"os/signal"
 	"time"
 
-	"github.com/robbyt/go-supervisor/v2/supervisor"
+	"github.com/robbyt/go-supervisor/supervisor"
 )
 
 type worker struct{}
@@ -29,6 +29,7 @@ func (worker) Run(ctx context.Context) error {
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
+
 	app := supervisor.New(supervisor.Config{ShutdownTimeout: 10 * time.Second})
 	if err := app.Add("worker", worker{}); err != nil {
 		log.Fatal(err)
