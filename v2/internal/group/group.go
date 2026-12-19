@@ -30,6 +30,7 @@ type child struct {
 }
 
 type Group struct {
+	monitor           supervisor.Monitor
 	startup, shutdown time.Duration
 	started           atomic.Bool
 	ready, done       chan struct{}
@@ -72,10 +73,13 @@ func (g *Group) Apply(ctx context.Context, desired map[string]Spec) error {
 	}
 }
 
-func (g *Group) Run(ctx context.Context) error {
+func (g *Group) Run(ctx context.Context) (result error) {
 	if !g.started.CompareAndSwap(false, true) {
 		return errors.New("group already started")
 	}
+	g.monitor.Set(supervisor.Starting)
+	defer func() { g.monitor.Finish(result) }()
+	g.monitor.Set(supervisor.Running)
 	close(g.ready)
 	var failure error
 loop:
@@ -96,6 +100,7 @@ loop:
 			}
 		}
 	}
+	g.monitor.Set(supervisor.Stopping)
 	close(g.done)
 	return errors.Join(failure, g.stop(g.live))
 }
@@ -186,4 +191,9 @@ func (g *Group) stop(children map[string]*child) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func (g *Group) State() supervisor.State { return g.monitor.State() }
+func (g *Group) Watch(ctx context.Context, out chan<- supervisor.State) error {
+	return g.monitor.Watch(ctx, out)
 }
