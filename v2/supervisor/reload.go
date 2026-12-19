@@ -23,7 +23,7 @@ type Configurable[T any] interface {
 
 // Reload visits targets in registration order and joins their errors.
 // Overlapping requests fail immediately. Shutdown cancels an active reload.
-func (s *Supervisor) Reload(ctx context.Context) error {
+func (s *Supervisor) Reload(ctx context.Context) (result error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -40,6 +40,9 @@ func (s *Supervisor) Reload(ctx context.Context) error {
 	s.cancelReload = cancel
 	s.mu.Unlock()
 	defer func() {
+		if work.Err() == nil {
+			s.monitor.Report(result)
+		}
 		cancel()
 		s.mu.Lock()
 		s.cancelReload = nil

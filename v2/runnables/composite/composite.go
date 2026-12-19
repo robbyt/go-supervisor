@@ -49,3 +49,5 @@ func (r *Runner) Apply(ctx context.Context, members map[string]Member) error {
 	}
 	return r.group.Apply(ctx, desired)
 }
+
+func (r *Runner) Status() supervisor.Status { return r.group.Status() }

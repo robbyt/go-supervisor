@@ -205,3 +205,5 @@ func (s *Supervisor) State() State { return s.monitor.State() }
 func (s *Supervisor) Watch(ctx context.Context, out chan<- State) error {
 	return s.monitor.Watch(ctx, out)
 }
+
+func (s *Supervisor) Status() Status { return s.monitor.Status() }

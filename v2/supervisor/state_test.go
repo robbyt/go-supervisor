@@ -52,3 +52,22 @@ func TestWatchCancellation(t *testing.T) {
 		close(ch)
 	}
 }
+
+func TestStatus(t *testing.T) {
+	var m Monitor
+	m.Set(Running)
+	problem := errors.New("rejected")
+	m.Report(problem)
+	if st := m.Status(); !st.Ready || st.State != Running || !errors.Is(st.LastError, problem) {
+		t.Fatal(st)
+	}
+	m.Report(nil)
+	if m.Status().LastError != nil {
+		t.Fatal("did not clear error")
+	}
+	m.Finish(problem)
+	m.Report(nil)
+	if st := m.Status(); st.Ready || st.State != Failed || !errors.Is(st.LastError, problem) {
+		t.Fatal(st)
+	}
+}
