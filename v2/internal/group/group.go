@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync/atomic"
 	"time"
 
@@ -22,15 +23,21 @@ type update struct {
 }
 
 type child struct {
-	service supervisor.Runnable
-	id      string
-	spec    Spec
-	cancel  context.CancelFunc
-	done    chan struct{}
-	err     error
+	stopping bool
+	service  supervisor.Runnable
+	id       string
+	spec     Spec
+	cancel   context.CancelFunc
+	done     chan struct{}
+	err      error
 }
 
 type Group struct {
+	Restart  *Policy
+	retries  chan *retry
+	pending  map[string]*retry
+	failures map[string][]time.Time
+
 	snapshot          atomic.Pointer[map[string]supervisor.Runnable]
 	monitor           supervisor.Monitor
 	startup, shutdown time.Duration
@@ -48,7 +55,13 @@ func New(startup, shutdown time.Duration) *Group {
 	if shutdown <= 0 {
 		shutdown = 5 * time.Second
 	}
-	return &Group{startup: startup, shutdown: shutdown, ready: make(chan struct{}), done: make(chan struct{}), requests: make(chan update), exits: make(chan *child), live: make(map[string]*child)}
+	return &Group{
+		startup: startup, shutdown: shutdown,
+		ready: make(chan struct{}), done: make(chan struct{}),
+		requests: make(chan update), exits: make(chan *child),
+		live: make(map[string]*child), retries: make(chan *retry),
+		pending: make(map[string]*retry), failures: make(map[string][]time.Time),
+	}
 }
 
 func (g *Group) Ready() <-chan struct{} { return g.ready }
@@ -99,37 +112,85 @@ loop:
 			}
 			delete(g.live, c.id)
 			g.publish()
-			if c.err != nil {
+			if c.err == nil {
+				g.forget(c.id)
+				continue
+			}
+			if g.Restart == nil {
 				failure = fmt.Errorf("%s: %w", c.id, c.err)
 				break loop
 			}
+			g.retry(c.id, c.spec, c.err)
+		case ticket := <-g.retries:
+			if g.pending[ticket.id] != ticket || ctx.Err() != nil {
+				continue
+			}
+			delete(g.pending, ticket.id)
+			if err := g.start(ctx, ticket.id, ticket.spec); err != nil && g.live[ticket.id] == nil {
+				g.retry(ticket.id, ticket.spec, err)
+			}
+			g.publish()
 		}
 	}
 	g.monitor.Set(supervisor.Stopping)
 	close(g.done)
+	for id := range g.pending {
+		g.forget(id)
+	}
 	defer g.publish()
 	return errors.Join(failure, g.stop(g.live))
 }
 
-func (g *Group) apply(ctx context.Context, desired map[string]Spec) error {
+func (g *Group) retry(id string, spec Spec, cause error) {
+	if err := g.schedule(id, spec, cause); err != nil {
+		slog.Error("server unavailable", "error", err)
+	}
+}
+
+// A running child and a scheduled restart both represent a desired ID.
+func diff(live map[string]*child, pending map[string]*retry, desired map[string]Spec) (map[string]*child, map[string]Spec) {
 	removed := make(map[string]*child)
-	for id, c := range g.live {
-		if next, ok := desired[id]; !ok || next.Revision != c.spec.Revision {
+	additions := make(map[string]Spec)
+	for id, c := range live {
+		if next, ok := desired[id]; !ok || next.Revision != c.spec.Revision || c.stopping {
 			removed[id] = c
 		}
+	}
+	for id, spec := range desired {
+		if live[id] != nil && removed[id] == nil {
+			continue
+		}
+		if t := pending[id]; t != nil && t.spec.Revision == spec.Revision {
+			continue
+		}
+		additions[id] = spec
+	}
+	return removed, additions
+}
+
+func (g *Group) apply(ctx context.Context, desired map[string]Spec) error {
+	removed, additions := diff(g.live, g.pending, desired)
+	for id, t := range g.pending {
+		if next, ok := desired[id]; !ok || next.Revision != t.spec.Revision {
+			g.forget(id)
+		}
+	}
+	for id := range removed {
+		g.forget(id)
 	}
 	if err := g.stop(removed); err != nil {
 		return err
 	}
 	var errs []error
-	for id, spec := range desired {
+	for id := range g.pending {
+		errs = append(errs, fmt.Errorf("%s awaiting restart: %w", id, supervisor.ErrBusy))
+	}
+	for id, spec := range additions {
 		if err := ctx.Err(); err != nil {
 			return errors.Join(append(errs, err)...)
 		}
-		if g.live[id] == nil {
-			if err := g.start(ctx, id, spec); err != nil {
-				errs = append(errs, fmt.Errorf("%s: %w", id, err))
-			}
+		if err := g.start(ctx, id, spec); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", id, err))
 		}
 	}
 	return errors.Join(errs...)
@@ -182,6 +243,7 @@ func (g *Group) stop(children map[string]*child) error {
 	timeout := time.NewTimer(g.shutdown)
 	defer timeout.Stop()
 	for _, c := range children {
+		c.stopping = true
 		c.cancel()
 	}
 	var errs []error

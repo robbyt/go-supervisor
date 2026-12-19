@@ -11,7 +11,13 @@ import (
 	"github.com/robbyt/go-supervisor/v2/supervisor"
 )
 
+// RestartPolicy applies independently to each server. Defaults are five
+// restarts per minute with exponential delay from 100 ms to 30 seconds.
+// A negative Limit disables retries.
+type RestartPolicy = group.Policy
+
 type Config struct {
+	Restart         RestartPolicy
 	StartupTimeout  time.Duration
 	ShutdownTimeout time.Duration
 }
@@ -19,7 +25,9 @@ type Config struct {
 type Runner struct{ group *group.Group }
 
 func New(cfg Config) *Runner {
-	return &Runner{group: group.New(cfg.StartupTimeout, cfg.ShutdownTimeout)}
+	g := group.New(cfg.StartupTimeout, cfg.ShutdownTimeout)
+	g.Restart = &cfg.Restart
+	return &Runner{group: g}
 }
 func (r *Runner) Run(ctx context.Context) error { return r.group.Run(ctx) }
 func (r *Runner) Ready() <-chan struct{}        { return r.group.Ready() }
