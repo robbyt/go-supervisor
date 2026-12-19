@@ -41,3 +41,5 @@ func (r *Runner) State() supervisor.State { return r.group.State() }
 func (r *Runner) Watch(ctx context.Context, out chan<- supervisor.State) error {
 	return r.group.Watch(ctx, out)
 }
+
+func (r *Runner) States() map[string]supervisor.State { return r.group.States() }

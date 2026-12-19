@@ -22,14 +22,16 @@ type update struct {
 }
 
 type child struct {
-	id     string
-	spec   Spec
-	cancel context.CancelFunc
-	done   chan struct{}
-	err    error
+	service supervisor.Runnable
+	id      string
+	spec    Spec
+	cancel  context.CancelFunc
+	done    chan struct{}
+	err     error
 }
 
 type Group struct {
+	snapshot          atomic.Pointer[map[string]supervisor.Runnable]
 	monitor           supervisor.Monitor
 	startup, shutdown time.Duration
 	started           atomic.Bool
@@ -88,12 +90,15 @@ loop:
 		case <-ctx.Done():
 			break loop
 		case req := <-g.requests:
-			req.result <- g.apply(ctx, req.desired)
+			err := g.apply(ctx, req.desired)
+			g.publish()
+			req.result <- err
 		case c := <-g.exits:
 			if g.live[c.id] != c {
 				continue
 			}
 			delete(g.live, c.id)
+			g.publish()
 			if c.err != nil {
 				failure = fmt.Errorf("%s: %w", c.id, c.err)
 				break loop
@@ -102,6 +107,7 @@ loop:
 	}
 	g.monitor.Set(supervisor.Stopping)
 	close(g.done)
+	defer g.publish()
 	return errors.Join(failure, g.stop(g.live))
 }
 
@@ -135,7 +141,7 @@ func (g *Group) start(ctx context.Context, id string, spec Spec) error {
 		return errors.New("nil service")
 	}
 	run, cancel := context.WithCancel(ctx)
-	c := &child{id: id, spec: spec, done: make(chan struct{}), cancel: cancel}
+	c := &child{service: r, id: id, spec: spec, done: make(chan struct{}), cancel: cancel}
 	g.live[id] = c
 	go func() {
 		defer cancel()
@@ -196,4 +202,30 @@ func (g *Group) stop(children map[string]*child) error {
 func (g *Group) State() supervisor.State { return g.monitor.State() }
 func (g *Group) Watch(ctx context.Context, out chan<- supervisor.State) error {
 	return g.monitor.Watch(ctx, out)
+}
+
+func (g *Group) publish() {
+	entries := make(map[string]supervisor.Runnable, len(g.live))
+	for id, c := range g.live {
+		entries[id] = c.service
+	}
+	g.snapshot.Store(&entries)
+}
+
+// Services is a read-only view. The owner replaces the map after each update.
+func (g *Group) Services() map[string]supervisor.Runnable {
+	if entries := g.snapshot.Load(); entries != nil {
+		return *entries
+	}
+	return nil
+}
+
+func (g *Group) States() map[string]supervisor.State {
+	states := make(map[string]supervisor.State)
+	for id, service := range g.Services() {
+		if s, ok := service.(supervisor.Stateful); ok {
+			states[id] = s.State()
+		}
+	}
+	return states
 }
