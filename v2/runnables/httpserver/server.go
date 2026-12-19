@@ -58,3 +58,5 @@ func (r *Runner) State() supervisor.State { return r.monitor.State() }
 func (r *Runner) Watch(ctx context.Context, out chan<- supervisor.State) error {
 	return r.monitor.Watch(ctx, out)
 }
+
+func (r *Runner) Status() supervisor.Status { return r.monitor.Status() }

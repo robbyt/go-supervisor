@@ -23,31 +23,54 @@ type Stateful interface {
 	Watch(context.Context, chan<- State) error
 }
 
-// Monitor is a zero-value-ready publisher for services. A single lifecycle
+// Status describes the current phase and the result of the last operation.
+// Ready describes availability now. Ready() is the one-time startup gate.
+type Status struct {
+	State     State
+	Ready     bool
+	LastError error
+}
+
+// Monitor publishes status for a service. Its zero value is idle. One lifecycle
 // owner sets the state. Observers never hold the lock while sending.
 type Monitor struct {
 	mu      sync.Mutex
-	state   State
+	status  Status
 	changed chan struct{}
 }
 
-func (m *Monitor) State() State {
+func (m *Monitor) State() State { return m.Status().State }
+
+func (m *Monitor) Status() Status {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.state == "" {
-		return Idle
+	if m.status.State == "" {
+		return Status{State: Idle}
 	}
-	return m.state
+	return m.status
 }
 
+// Set publishes a lifecycle phase. Use Finish for terminal failures.
 func (m *Monitor) Set(state State) {
+	m.publish(Status{State: state, Ready: state == Running})
+}
+
+// Report records an operation result without changing a working service's
+// availability. A late result cannot overwrite a shutdown or terminal state.
+func (m *Monitor) Report(err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.state == state {
-		return
+	if m.status.State == Running {
+		m.status.LastError = err
 	}
-	m.state = state
-	if m.changed != nil {
+}
+
+func (m *Monitor) publish(next Status) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	previous := m.status.State
+	m.status = next
+	if previous != next.State && m.changed != nil {
 		close(m.changed)
 		m.changed = nil
 	}
@@ -56,7 +79,7 @@ func (m *Monitor) Set(state State) {
 // Finish publishes the terminal state after cleanup.
 func (m *Monitor) Finish(err error) {
 	if err != nil {
-		m.Set(Failed)
+		m.publish(Status{State: Failed, LastError: err})
 	} else {
 		m.Set(Stopped)
 	}
@@ -73,7 +96,7 @@ func (m *Monitor) Watch(ctx context.Context, out chan<- State) error {
 		if m.changed == nil {
 			m.changed = make(chan struct{})
 		}
-		state, changed := m.state, m.changed
+		state, changed := m.status.State, m.changed
 		m.mu.Unlock()
 		if state == "" {
 			state = Idle

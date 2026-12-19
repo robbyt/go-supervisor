@@ -55,11 +55,14 @@ func TestRestartBudget(t *testing.T) {
 		if attempts.Load() != 3 || siblings.Load() != 1 || len(g.Services()) != 1 {
 			t.Fatalf("restarts %d siblings %d", attempts.Load(), siblings.Load())
 		}
+		if !errors.Is(g.Status().LastError, crash) {
+			t.Fatal(g.Status())
+		}
 		desired["web"] = desired["web:stop"]
 		if err := g.Apply(ctx, desired); err != nil {
 			t.Fatal(err)
 		}
-		if len(g.Services()) != 2 {
+		if g.Status().LastError != nil || len(g.Services()) != 2 {
 			t.Fatal("no recovery")
 		}
 		cancel()

@@ -49,8 +49,14 @@ func TestApply(t *testing.T) {
 	if err := r.Apply(ctx, map[string]httpserver.Config{"a": good, "b": bad}); err == nil {
 		t.Fatal("expected bind error")
 	}
+	if st := r.Status(); st.LastError == nil || !st.Ready || len(r.States()) != 1 {
+		t.Fatal(st)
+	}
 	if err := r.Apply(ctx, nil); err != nil {
 		t.Fatal(err)
+	}
+	if r.Status().LastError != nil {
+		t.Fatal("stale error")
 	}
 	cancel()
 	if err := <-done; err != nil {

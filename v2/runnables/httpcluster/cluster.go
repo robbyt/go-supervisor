@@ -51,3 +51,5 @@ func (r *Runner) Watch(ctx context.Context, out chan<- supervisor.State) error {
 }
 
 func (r *Runner) States() map[string]supervisor.State { return r.group.States() }
+
+func (r *Runner) Status() supervisor.Status { return r.group.Status() }

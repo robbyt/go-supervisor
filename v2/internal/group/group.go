@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"sync/atomic"
 	"time"
 
@@ -105,6 +104,7 @@ loop:
 		case req := <-g.requests:
 			err := g.apply(ctx, req.desired)
 			g.publish()
+			g.monitor.Report(err)
 			req.result <- err
 		case c := <-g.exits:
 			if g.live[c.id] != c {
@@ -127,8 +127,11 @@ loop:
 				continue
 			}
 			delete(g.pending, ticket.id)
-			if err := g.start(ctx, ticket.id, ticket.spec); err != nil && g.live[ticket.id] == nil {
+			err := g.start(ctx, ticket.id, ticket.spec)
+			if err != nil && g.live[ticket.id] == nil {
 				g.retry(ticket.id, ticket.spec, err)
+			} else if len(g.pending) == 0 {
+				g.monitor.Report(err)
 			}
 			g.publish()
 		}
@@ -144,7 +147,9 @@ loop:
 
 func (g *Group) retry(id string, spec Spec, cause error) {
 	if err := g.schedule(id, spec, cause); err != nil {
-		slog.Error("server unavailable", "error", err)
+		g.monitor.Report(err)
+	} else {
+		g.monitor.Report(fmt.Errorf("restarting %s: %w", id, cause))
 	}
 }
 
@@ -294,3 +299,5 @@ func (g *Group) States() map[string]supervisor.State {
 	}
 	return states
 }
+
+func (g *Group) Status() supervisor.Status { return g.monitor.Status() }

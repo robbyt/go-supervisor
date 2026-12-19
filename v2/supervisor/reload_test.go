@@ -41,6 +41,31 @@ func TestReloadResults(t *testing.T) {
 	}
 }
 
+func TestCanceledReloadStatus(t *testing.T) {
+	s := New(Config{})
+	request, cancelRequest := context.WithCancel(t.Context())
+	defer cancelRequest()
+	register(t, s, "worker", reloadFunc(func(ctx context.Context) error {
+		cancelRequest() // Cancel only the first request, after admission.
+		return ctx.Err()
+	}))
+	stop, done := start(t, s)
+	receive(t, s.Ready())
+	if err := s.Reload(request); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if st := s.Status(); !st.Ready || !errors.Is(st.LastError, context.Canceled) {
+		t.Fatalf("after cancellation: %+v", st)
+	}
+	if err := s.Reload(t.Context()); err != nil || s.Status().LastError != nil {
+		t.Fatalf("after retry: %v, %+v", err, s.Status())
+	}
+	stop()
+	if err := receive(t, done); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestReloadDuringShutdown(t *testing.T) {
 	s := New(Config{})
 	entered := make(chan struct{})
@@ -59,6 +84,9 @@ func TestReloadDuringShutdown(t *testing.T) {
 	}
 	if err := receive(t, done); err != nil {
 		t.Fatal(err)
+	}
+	if st := s.Status(); st.State != Stopped || st.LastError != nil {
+		t.Fatalf("shutdown result overwritten: %+v", st)
 	}
 }
 
