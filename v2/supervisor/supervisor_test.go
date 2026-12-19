@@ -3,6 +3,7 @@ package supervisor
 import (
 	"context"
 	"errors"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -52,10 +53,10 @@ func TestReverseShutdown(t *testing.T) {
 			}
 			return ctx.Err()
 		}
-		s.Add(r)
+		register(t, s, strconv.Itoa(i), r)
 	}
 	outer := New(Config{})
-	outer.Add(s)
+	register(t, outer, "nested", s)
 	cancel, done := start(t, outer)
 	receive(t, outer.Ready())
 	cancel()
@@ -77,7 +78,7 @@ func TestStartup(t *testing.T) {
 			s := New(cfg)
 			entered := make(chan struct{})
 			sentinel := errors.New("failed")
-			s.Add(gated{func(ctx context.Context) error {
+			register(t, s, "first", gated{func(ctx context.Context) error {
 				close(entered)
 				switch mode {
 				case "failure":
@@ -88,7 +89,7 @@ func TestStartup(t *testing.T) {
 				<-ctx.Done()
 				return ctx.Err()
 			}, make(chan struct{})})
-			s.Add(service(func(context.Context) error { t.Error("started downstream"); return nil }))
+			register(t, s, "next", service(func(context.Context) error { t.Error("started downstream"); return nil }))
 			if mode == "pre-cancel" {
 				ctx, cancel := context.WithCancel(t.Context())
 				cancel()
@@ -135,8 +136,8 @@ func TestBoundedShutdown(t *testing.T) {
 	release := make(chan struct{})
 	defer close(release)
 	interrupted := make(chan struct{})
-	s.Add(service(func(ctx context.Context) error { <-ctx.Done(); close(interrupted); return nil }))
-	s.Add(service(func(context.Context) error { <-release; return nil }))
+	register(t, s, "a", service(func(ctx context.Context) error { <-ctx.Done(); close(interrupted); return nil }))
+	register(t, s, "b", service(func(context.Context) error { <-release; return nil }))
 	cancel, done := start(t, s)
 	receive(t, s.Ready())
 	cancel()
@@ -144,4 +145,43 @@ func TestBoundedShutdown(t *testing.T) {
 		t.Fatal(err)
 	}
 	receive(t, interrupted)
+}
+
+func register(t *testing.T, s *Supervisor, name string, r Runnable) {
+	t.Helper()
+	if err := s.Add(name, r); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRegistration(t *testing.T) {
+	s := New(Config{})
+	r := New(Config{})
+	register(t, s, "nested", r)
+	register(t, s, "func", service(func(ctx context.Context) error { <-ctx.Done(); return nil }))
+	for _, name := range []string{"", "nested"} {
+		if s.Add(name, r) == nil {
+			t.Fatal("bad name accepted")
+		}
+	}
+	if s.Add("nil", nil) == nil {
+		t.Fatal("nil accepted")
+	}
+	states := s.States()
+	delete(states, "nested")
+	if s.States()["nested"] != Idle {
+		t.Fatal("shared map")
+	}
+	cancel, done := start(t, s)
+	receive(t, s.Ready())
+	if s.Add("late", r) == nil {
+		t.Fatal("registered after Run")
+	}
+	cancel()
+	if err := receive(t, done); err != nil {
+		t.Fatal(err)
+	}
+	if s.States()["nested"] != Stopped {
+		t.Fatal("missing final state")
+	}
 }

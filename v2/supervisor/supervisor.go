@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 )
@@ -31,7 +32,7 @@ type Supervisor struct {
 	monitor  Monitor
 	cfg      Config
 	mu       sync.Mutex
-	services []Runnable
+	services []registration
 	started  bool
 	ready    chan struct{}
 }
@@ -49,13 +50,42 @@ func New(cfg Config) *Supervisor {
 	return &Supervisor{cfg: cfg, ready: make(chan struct{})}
 }
 
-func (s *Supervisor) Add(r Runnable) {
+type registration struct {
+	name    string
+	service Runnable
+}
+
+// Add appends a service in startup order. The name is its stable identity.
+func (s *Supervisor) Add(name string, r Runnable) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.started {
-		panic("registration after Run")
+		return errors.New("cannot add after Run")
 	}
-	s.services = append(s.services, r)
+	if name == "" || r == nil {
+		return errors.New("name and service are required")
+	}
+	for _, entry := range s.services {
+		if entry.name == name {
+			return fmt.Errorf("duplicate service %q", name)
+		}
+	}
+	s.services = append(s.services, registration{name, r})
+	return nil
+}
+
+// States returns a fresh map of observable services. Each read is independent.
+func (s *Supervisor) States() map[string]State {
+	s.mu.Lock()
+	entries := slices.Clone(s.services)
+	s.mu.Unlock()
+	states := make(map[string]State, len(entries))
+	for _, entry := range entries {
+		if r, ok := entry.service.(Stateful); ok {
+			states[entry.name] = r.State()
+		}
+	}
+	return states
 }
 
 func (s *Supervisor) Ready() <-chan struct{} { return s.ready }
@@ -99,7 +129,8 @@ func (s *Supervisor) Run(ctx context.Context) (result error) {
 
 	var children []*child
 	exits := make(chan struct{}, 1)
-	for i, r := range s.services {
+	for _, entry := range s.services {
+		r := entry.service
 		select {
 		case <-ctx.Done():
 			return s.stop(children)
@@ -107,7 +138,7 @@ func (s *Supervisor) Run(ctx context.Context) (result error) {
 			return s.stop(children)
 		default:
 		}
-		s.cfg.Logger.Debug("starting service", "index", i)
+		s.cfg.Logger.Debug("starting service", "name", entry.name)
 		children = append(children, launch(ctx, r, exits))
 		if gate, ok := r.(Ready); ok {
 			select {
@@ -116,11 +147,11 @@ func (s *Supervisor) Run(ctx context.Context) (result error) {
 			case <-exits:
 				err := s.stop(children)
 				if err == nil && ctx.Err() == nil {
-					return fmt.Errorf("service exited before startup completed at %d", i)
+					return fmt.Errorf("service exited before startup completed at %s", entry.name)
 				}
 				return err
 			case <-deadline(s.cfg.StartupTimeout):
-				return errors.Join(fmt.Errorf("startup %d: %w", i, context.DeadlineExceeded), s.stop(children))
+				return errors.Join(fmt.Errorf("startup %s: %w", entry.name, context.DeadlineExceeded), s.stop(children))
 			case <-gate.Ready():
 			}
 		}
@@ -151,13 +182,13 @@ func (s *Supervisor) stop(children []*child) error {
 		select {
 		case <-c.done:
 			if c.err != nil {
-				errs = append(errs, fmt.Errorf("service %d: %w", i, c.err))
+				errs = append(errs, fmt.Errorf("service %s: %w", s.services[i].name, c.err))
 			}
 		case <-timeout:
 			for _, pending := range children[:i] {
 				pending.cancel()
 			}
-			return errors.Join(append(errs, fmt.Errorf("shutdown %d: %w", i, context.DeadlineExceeded))...)
+			return errors.Join(append(errs, fmt.Errorf("shutdown %s: %w", s.services[i].name, context.DeadlineExceeded))...)
 		}
 	}
 	return errors.Join(errs...)
