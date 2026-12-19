@@ -28,6 +28,7 @@ type Config struct {
 
 // Supervisor is single-use. Register services before calling Run.
 type Supervisor struct {
+	monitor  Monitor
 	cfg      Config
 	mu       sync.Mutex
 	services []Runnable
@@ -85,12 +86,14 @@ func launch(parent context.Context, r Runnable, exits chan<- struct{}) *child {
 
 // Run starts services in order. Any service exit or parent cancellation
 // initiates shutdown. Run joins all failures observed within the deadline.
-func (s *Supervisor) Run(ctx context.Context) error {
+func (s *Supervisor) Run(ctx context.Context) (result error) {
 	s.mu.Lock()
 	if s.started {
 		s.mu.Unlock()
 		return errors.New("supervisor already started")
 	}
+	s.monitor.Set(Starting)
+	defer func() { s.monitor.Finish(result) }()
 	s.started = true
 	s.mu.Unlock()
 
@@ -122,6 +125,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 			}
 		}
 	}
+	s.monitor.Set(Running)
 	close(s.ready)
 	select {
 	case <-ctx.Done():
@@ -138,6 +142,7 @@ func deadline(d time.Duration) <-chan time.Time {
 }
 
 func (s *Supervisor) stop(children []*child) error {
+	s.monitor.Set(Stopping)
 	timeout := deadline(s.cfg.ShutdownTimeout)
 	var errs []error
 	for i := len(children) - 1; i >= 0; i-- {
@@ -156,4 +161,9 @@ func (s *Supervisor) stop(children []*child) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func (s *Supervisor) State() State { return s.monitor.State() }
+func (s *Supervisor) Watch(ctx context.Context, out chan<- State) error {
+	return s.monitor.Watch(ctx, out)
 }
