@@ -29,6 +29,12 @@ func TestApply(t *testing.T) {
 	if err := r.Apply(ctx, map[string]httpserver.Config{"a": good}); err != nil {
 		t.Fatal(err)
 	}
+	addr := r.Addresses()["a"]
+	invalid := good
+	invalid.Addr = "127.0.0.1:65536"
+	if err := r.Apply(ctx, map[string]httpserver.Config{"a": invalid}); err == nil || addr == "" || r.Addresses()["a"] != addr {
+		t.Fatal("invalid port should leave the original server running")
+	}
 	stopped, stop := context.WithCancel(ctx)
 	stop()
 	if err := r.Apply(stopped, nil); !errors.Is(err, context.Canceled) {

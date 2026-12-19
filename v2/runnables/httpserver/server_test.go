@@ -96,6 +96,24 @@ func TestReload(t *testing.T) {
 	}
 }
 
+func TestInvalidPortKeepsListener(t *testing.T) {
+	r := New(config("original"))
+	cancel, done := run(t, r)
+	addr := r.ListenAddr()
+	for _, invalid := range []string{"127.0.0.1:65536", "127.0.0.1:-1"} {
+		next := config("updated")
+		next.Addr = invalid
+		if err := r.Apply(t.Context(), next); err == nil || !r.Status().Ready || r.ListenAddr() != addr {
+			t.Fatalf("invalid replacement %s, status %+v, err %v", next.Addr, r.Status(), err)
+		}
+		get(t, r, "original")
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestFailedReplacement(t *testing.T) {
 	a := New(config("a"))
 	b := New(config("b"))

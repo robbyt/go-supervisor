@@ -30,7 +30,13 @@ func (c Config) Validate() error {
 	if c.Addr == "" || c.Handler == nil {
 		return errors.New("address and handler are required")
 	}
-	if _, _, err := net.SplitHostPort(c.Addr); err != nil {
+	_, port, err := net.SplitHostPort(c.Addr)
+	if err != nil {
+		return err
+	}
+	// Validate the port before draining a live listener. Keep port zero
+	// and named TCP services valid, as in net.ListenConfig.Listen.
+	if _, err := net.LookupPort("tcp", port); err != nil {
 		return err
 	}
 	if c.ReadTimeout < 0 || c.WriteTimeout < 0 || c.IdleTimeout < 0 || c.DrainTimeout < 0 {
