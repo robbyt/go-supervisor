@@ -40,9 +40,7 @@ func (s *Supervisor) Reload(ctx context.Context) (result error) {
 	s.cancelReload = cancel
 	s.mu.Unlock()
 	defer func() {
-		if work.Err() == nil {
-			s.monitor.Report(result)
-		}
+		s.monitor.Report(result)
 		cancel()
 		s.mu.Lock()
 		s.cancelReload = nil
