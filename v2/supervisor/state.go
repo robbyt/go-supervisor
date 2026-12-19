@@ -9,12 +9,13 @@ import (
 type State string
 
 const (
-	Idle     State = "idle"
-	Starting State = "starting"
-	Running  State = "running"
-	Stopping State = "stopping"
-	Stopped  State = "stopped"
-	Failed   State = "failed"
+	Idle      State = "idle"
+	Starting  State = "starting"
+	Running   State = "running"
+	Reloading State = "reloading"
+	Stopping  State = "stopping"
+	Stopped   State = "stopped"
+	Failed    State = "failed"
 )
 
 // Stateful services support both immediate reads and observation.

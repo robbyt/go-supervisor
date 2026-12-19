@@ -37,10 +37,19 @@ func (r *Runner) Ready() <-chan struct{}        { return r.group.Ready() }
 func (r *Runner) Apply(ctx context.Context, configs map[string]httpserver.Config) error {
 	desired := make(map[string]group.Spec, len(configs))
 	for id, cfg := range configs {
-		if id == "" || cfg.Addr == "" || cfg.Handler == nil {
+		if id == "" {
 			return fmt.Errorf("invalid server %q", id)
 		}
-		desired[id] = group.Spec{Revision: cfg.Addr + "\x00" + cfg.Revision, New: func() supervisor.Runnable { return httpserver.New(cfg) }}
+		if err := cfg.Validate(); err != nil {
+			return fmt.Errorf("%s: %w", id, err)
+		}
+		// A handler can close over arbitrary values. Revision is the caller's
+		// explicit signal for those changes. Listener settings compare by value.
+		key := fmt.Sprintf("%q %q %d %d %d %d", cfg.Revision, cfg.Addr, cfg.ReadTimeout, cfg.WriteTimeout, cfg.IdleTimeout, cfg.DrainTimeout)
+		desired[id] = group.Spec{
+			Revision: key,
+			New:      func() supervisor.Runnable { return httpserver.New(cfg) },
+		}
 	}
 	return r.group.Apply(ctx, desired)
 }
@@ -53,3 +62,16 @@ func (r *Runner) Watch(ctx context.Context, out chan<- supervisor.State) error {
 func (r *Runner) States() map[string]supervisor.State { return r.group.States() }
 
 func (r *Runner) Status() supervisor.Status { return r.group.Status() }
+
+// Addresses returns the current bound addresses, including assigned ports.
+func (r *Runner) Addresses() map[string]string {
+	out := make(map[string]string)
+	for id, service := range r.group.Services() {
+		if server, ok := service.(*httpserver.Runner); ok {
+			if addr := server.ListenAddr(); addr != "" {
+				out[id] = addr
+			}
+		}
+	}
+	return out
+}
