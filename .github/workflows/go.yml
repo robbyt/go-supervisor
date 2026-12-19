@@ -26,7 +26,7 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-          cache-dependency-path: go.sum
+          cache-dependency-path: go.mod
 
       - name: Display Go version
         run: go version
@@ -41,12 +41,7 @@ jobs:
           cache-invalidation-interval: 30
 
       - name: Go test
-        run: |
-          go test \
-          -cover -coverprofile=unit.coverage.out \
-          github.com/robbyt/go-supervisor/internal/... \
-          github.com/robbyt/go-supervisor/runnables/... \
-          github.com/robbyt/go-supervisor/supervisor/...
+        run: go test -cover -coverprofile=unit.coverage.out ./...
 
       - name: Build examples
         run: go build ./examples/...
@@ -83,7 +78,7 @@ jobs:
           # caches with the `build` job: setup-go keys the cache on the OS, Go
           # version, and go.sum hash, so both jobs restore from the same entry.
           cache: true
-          cache-dependency-path: go.sum
+          cache-dependency-path: go.mod
 
       - name: Display Go version
         run: go version
